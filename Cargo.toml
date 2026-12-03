@@ -28,6 +28,7 @@ members = [
     "crates/sandogasa-mailman",
     "crates/sandogasa-meetbot",
     "crates/sandogasa-nvd",
+    "crates/sandogasa-pkgref",
     "crates/sandogasa-repology",
     "crates/sandogasa-review",
     "crates/sandogasa-rpmvercmp",
