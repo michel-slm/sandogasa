@@ -2045,6 +2045,7 @@ dependencies = [
  "sandogasa-gitlab",
  "sandogasa-jira",
  "sandogasa-kojihub",
+ "sandogasa-rhel-jira",
  "sandogasa-rpmvercmp",
  "serde",
  "serde_json",
