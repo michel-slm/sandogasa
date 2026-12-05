@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+### New crate: sandogasa-rhel-jira
+
+`cpu-sig-tracker jira` knows what Red Hat expects of an issue for a
+CentOS Stream change: one per branch, the one affected version to name,
+a priority from the CVE's severity, and what an empty search can and
+cannot mean while Product Security's trackers are restricted. All of it
+lived inside `cpu-sig-tracker`, which is built for the Proposed Updates
+SIG and has no library, so no other tool could file such an issue
+without writing it again. The search, the CVE lookups and the draft now
+live in the `sandogasa-rhel-jira` crate, as `issue`; `sandogasa-jira`
+stays a client that knows nothing of Red Hat. `cpu-sig-tracker jira`
+uses it unchanged: its report, its JSON, its `--help` and its man page
+are what they were, and the tests that drive the command against a mock
+Jira pass.
+
+What a second caller needed is now an argument: the command a note
+names for setting up credentials (`Search`, `check_against_metadata`),
+the question that confirms a priority disagreeing with the CVE's
+severity (`settle_priority`), and the tool whose cache and User-Agent
+the CVE lookups use (`cves_facts`, through `CveLookup`).
+
+The crate's API is what the tools call, shaped so it can grow without
+breaking them: the types a caller fills in (`Search`, `SummaryParts`,
+`CveBlock`, `CveLookup`) are made with `new` and set field by field,
+`RhelState` may gain a state, and no error is a `String`. The crate
+does not read branch names: it takes the RHEL major, which
+`cpu-sig-tracker` reads with `sandogasa_cbs::stream_major`. `jira
+--branch` still takes a release's own branch (`c10s`) and refuses any
+other, one that only starts from a release (`c10s-hs`) included.
+
+The address of Red Hat's Jira, and of an issue's page on it, are the
+crate's too (`SITE`, `browse_url`). `sandogasa-cbs` had its own, and now
+takes them from there: `rhel_jira::SITE` and `rhel_jira::browse_url`
+are what they were.
+
+### sandogasa-cve tells whether a CVE is public yet
+
+`cpu-sig-tracker sync-updates` lists an update only once every CVE it
+fixes is public, and the check behind that lived inside the tool: Red
+Hat's security data, then cve.org, then NVD. No other tool could ask
+the same before putting a CVE's details where anyone can read them. The
+check is now `sandogasa-cve`'s `disclosure` module (`is_public`), and
+answers what it answered.
+
+It asks at the `sources::Endpoints` it is given, where it read
+`cpu-sig-tracker`'s `CPU_SIG_TRACKER_*_BASE` variables itself, so
+`Endpoints` gains `nvd` and `with_nvd`. `cpu-sig-tracker` still reads
+those variables, and passes them on.
+
 ### Tests no longer fail at random with "Text file busy"
 
 `cargo test` could fail at random with "Text file busy (os error 26)",

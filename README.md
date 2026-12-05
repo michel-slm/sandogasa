@@ -80,11 +80,13 @@ library crates:
 - **`sandogasa-kojihub`** — Koji hub XML-RPC client
 - **`sandogasa-mailman`** — HyperKitty (Mailman 3) archive API client
 - **`sandogasa-meetbot`** — meetbot.fedoraproject.org meeting search client
-- **`sandogasa-cve`** — where a CVE is fixed: NVD and GitHub advisory data, an NVD cache paced to its rate limit, and the judgment of a build against a CVE's fixed versions and vulnerable ranges; and what a CVE is and how severe, with cve.org's record read beside NVD's
+- **`sandogasa-cve`** — where a CVE is fixed: NVD and GitHub advisory data, an NVD cache paced to its rate limit, and the judgment of a build against a CVE's fixed versions and vulnerable ranges; and what a CVE is, how severe, and whether it is public yet, with cve.org's record read beside NVD's
 - **`sandogasa-nvd`** — NVD (National Vulnerability Database) API client
 - **`sandogasa-repology`** — Repology package version tracking API client
 - **`sandogasa-review`** — shared keep/explain/remove resolution for
   reviewer-curated findings
+- **`sandogasa-rhel-jira`** — Red Hat's Jira conventions: finding or
+  drafting the RHEL issue a CentOS Stream change needs
 - **`sandogasa-rpmvercmp`** — RPM version comparison algorithm
 - **`sandogasa-sourcehut`** — Sourcehut (sr.ht) GraphQL API client for user
   activity reporting
