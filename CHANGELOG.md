@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+### New crate: sandogasa-pkgref
+
+Asked "which package?", a person answers with what they have: a binary
+package's name, a build as `rpm -q` prints it, an RPM file, a file on
+disk. No tool here could take all of those. `hs-relmon review` and
+`cpu-sig-tracker untag` each told a build from a package name their own
+way, `koji-diff` had a NEVRA parser nothing called, and nothing found
+the source package behind a file or a binary package for a release.
+
+`sandogasa-pkgref` does it in three parts a caller takes as needed:
+
+- `Reference::parse` reads the text as a name, a build, an RPM file or
+  a file's path, looking nothing up. A build's version and release both
+  start with a digit, which is what keeps `java-21-openjdk` a name.
+  `Nevra::parse` splits text known to name a build, with an epoch
+  written either way and a trailing `.arch` or `.rpm`.
+- `header::Rpm` reads a package's own header with `rpm`: of an RPM
+  file, an installed build, or the installed package that owns a file.
+  A `Header` has the build, its Vendor and its source RPM.
+- `resolve` asks a release's repositories through `fedrq`
+  (`FedrqLookup`, behind the `Lookup` trait a test replaces). `found`
+  reads an answer as a source package, the source packages that build
+  the name, or nothing; `across` asks several releases side by side and
+  `verdict` says whether they agree.
+
+### sandogasa-fedrq asks one query for a name's source package
+
+Telling whether a name is a source package in a release, and what
+builds it when it is not, took two `fedrq` runs (`src_exists`, then
+`resolve_to_source`), each paying fedrq's start-up. `Fedrq::providers`
+asks once, for names or file paths: each `Provider` is a source package
+of that name, or a binary package named so, providing it or shipping
+it, with the source package it was built from, its release and its
+Vendor.
+
 ### Tests no longer fail at random with "Text file busy"
 
 `cargo test` could fail at random with "Text file busy (os error 26)",

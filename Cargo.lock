@@ -2400,6 +2400,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandogasa-pkgref"
+version = "0.29.1"
+dependencies = [
+ "sandogasa-fedrq",
+ "tempfile",
+]
+
+[[package]]
 name = "sandogasa-repology"
 version = "0.29.1"
 dependencies = [
