@@ -243,6 +243,12 @@ releases and the tracker to the maintainers.
   - `#[cfg(test)] mod tests`.
 
 ## CLI behavior
+- **A list of more than a few items in a tool's output prints one item
+  per line, never comma-joined, sorted unless its order carries
+  meaning.** Indent the items under the line that says what they are,
+  such as the failed jobs under `dbranch`'s offer to retry them.
+  - Background: that offer (#387, 2026-12-23) first printed seven
+    failed salsa jobs on one comma-joined line, which was hard to read.
 - **A non-interactive subcommand (`show`, `search`) supports
   `--json`**, which prints pretty-printed, machine-readable JSON
   instead of human-readable text.
