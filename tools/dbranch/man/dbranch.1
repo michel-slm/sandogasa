@@ -457,7 +457,7 @@ Run, but narrate each step + command first (follow along)
 \fB\-q\fR, \fB\-\-quiet\fR
 Suppress tool output, showing it only when a step fails
 .SS dbranch watch-ci
-\fBdbranch watch\-ci\fR [\fB\-\-dry\-run\fR] [\fB\-\-explain\fR] [\fB\-C\fR|\fB\-\-repo\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIBRANCH\fR]
+\fBdbranch watch\-ci\fR [\fB\-\-dry\-run\fR] [\fB\-\-explain\fR] [\fB\-C\fR|\fB\-\-repo\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIBRANCH\fR]
 .PP
 Watch a branch\*(Aqs GitLab CI pipeline via glab
 .TP
@@ -469,6 +469,9 @@ Run, but narrate each step + command first (follow along)
 .TP
 \fB\-C\fR, \fB\-\-repo\fR \fI<DIR>\fR [default: .]
 Run in this package working directory
+.TP
+\fB\-y\fR, \fB\-\-yes\fR
+Retry jobs that failed on the CI infrastructure (a runner fault) without asking
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

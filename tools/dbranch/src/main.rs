@@ -649,6 +649,11 @@ pass it when that check can't run, or to include them anyway."
         /// Run in this package working directory.
         #[arg(short = 'C', long, default_value = ".", value_name = "DIR")]
         repo: PathBuf,
+
+        /// Retry jobs that failed on the CI infrastructure (a runner
+        /// fault) without asking.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -935,13 +940,14 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             repo,
             dry_run,
             explain,
+            yes,
         } => {
             let ui = Ui {
                 explain,
                 dry_run,
                 quiet: false,
             };
-            rebuild::watch_ci(&ui, &repo, branch)
+            rebuild::watch_ci(&ui, &repo, branch, yes)
         }
     }
 }

@@ -1295,6 +1295,20 @@ pub fn glab_pipeline_jobs_argv(project: &GitLabProject, pipeline_id: i64) -> Vec
     glab_api_argv(project, &endpoint)
 }
 
+/// `glab ci retry <job-id> -R <project>` — rerun one failed CI job in
+/// its pipeline. GitLab reruns the later-stage jobs it had skipped
+/// along with it.
+pub fn glab_ci_retry_argv(project: &GitLabProject, job_id: i64) -> Vec<String> {
+    argv(&[
+        "glab",
+        "ci",
+        "retry",
+        &job_id.to_string(),
+        "-R",
+        &project.url,
+    ])
+}
+
 /// One CI job's identity and state, parsed from glab's jobs JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobInfo {
@@ -1302,6 +1316,29 @@ pub struct JobInfo {
     pub name: String,
     pub stage: String,
     pub status: String,
+    /// GitLab's `failure_reason` for a failed job (`script_failure`,
+    /// `runner_system_failure`, …); empty otherwise.
+    pub failure_reason: String,
+    /// Whether the job may fail without failing the pipeline.
+    pub allow_failure: bool,
+}
+
+/// Whether GitLab's `failure_reason` for a job puts the failure on the
+/// CI infrastructure rather than on the job's own script, so that
+/// running it again can pass. `script_failure`, a build or test that
+/// failed, is not one, and neither is `job_execution_timeout`, which a
+/// hanging test also causes. A runner that cannot pull the job's image
+/// (salsa's registry answering 503) reports `runner_system_failure`.
+pub fn is_infrastructure_failure(reason: &str) -> bool {
+    matches!(
+        reason,
+        "api_failure"
+            | "data_integrity_failure"
+            | "runner_system_failure"
+            | "scheduler_failure"
+            | "stuck_or_timeout_failure"
+            | "unknown_failure"
+    )
 }
 
 /// Parse the jobs array from `glab api .../jobs`, sorted by id
@@ -1326,6 +1363,15 @@ pub fn parse_jobs(json: &str) -> Vec<JobInfo> {
                     .unwrap_or("")
                     .to_string(),
                 status: j.get("status")?.as_str()?.to_string(),
+                failure_reason: j
+                    .get("failure_reason")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                allow_failure: j
+                    .get("allow_failure")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false),
             })
         })
         .collect();
@@ -1402,7 +1448,7 @@ pub fn changelog_commit_message(version: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2152,6 +2198,86 @@ mod tests {
         assert_eq!(jobs[1].status, "running");
         assert!(parse_jobs("not json").is_empty());
         assert!(parse_jobs("{}").is_empty());
+    }
+
+    /// The jobs of salsa pipeline 1246279 (archlinux-keyring
+    /// 0~20261204-1, 2026-12-23), trimmed to the fields read: every job
+    /// that failed did so on the runner, the lintian ones because the
+    /// runner could not pull the lintian image from salsa's registry.
+    pub(crate) const SALSA_RUNNER_FAILURES: &str = r#"[
+        {"id": 10905398, "name": "lintian", "stage": "test", "status": "failed",
+         "failure_reason": "runner_system_failure", "allow_failure": false},
+        {"id": 10905396, "name": "build i386", "stage": "build", "status": "failed",
+         "failure_reason": "runner_system_failure", "allow_failure": false},
+        {"id": 10905370, "name": "build", "stage": "build", "status": "success",
+         "failure_reason": null, "allow_failure": false},
+        {"id": 10905369, "name": "piuparts", "stage": "test", "status": "failed",
+         "failure_reason": "runner_system_failure", "allow_failure": false},
+        {"id": 10905368, "name": "debrebuild", "stage": "test", "status": "failed",
+         "failure_reason": "runner_system_failure", "allow_failure": false},
+        {"id": 10905367, "name": "blhc", "stage": "test", "status": "failed",
+         "failure_reason": "runner_system_failure", "allow_failure": false},
+        {"id": 10905366, "name": "autopkgtest", "stage": "test", "status": "failed",
+         "failure_reason": "runner_system_failure", "allow_failure": false},
+        {"id": 10905365, "name": "test-uscan", "stage": "test", "status": "failed",
+         "failure_reason": "runner_system_failure", "allow_failure": false},
+        {"id": 10905363, "name": "test-build-all", "stage": "test", "status": "success",
+         "failure_reason": null, "allow_failure": false},
+        {"id": 10905362, "name": "build source", "stage": "build", "status": "success",
+         "failure_reason": null, "allow_failure": false}
+    ]"#;
+
+    #[test]
+    fn parse_jobs_reads_failure_reason_and_allow_failure() {
+        let jobs = parse_jobs(SALSA_RUNNER_FAILURES);
+        let lintian = jobs.iter().find(|j| j.name == "lintian").unwrap();
+        assert_eq!(lintian.failure_reason, "runner_system_failure");
+        assert!(!lintian.allow_failure);
+        let build = jobs.iter().find(|j| j.name == "build").unwrap();
+        assert_eq!(build.failure_reason, "");
+        let optional = parse_jobs(
+            r#"[{"id": 1, "name": "reprotest", "status": "failed",
+                 "failure_reason": "script_failure", "allow_failure": true}]"#,
+        );
+        assert!(optional[0].allow_failure);
+        assert_eq!(optional[0].stage, "");
+    }
+
+    #[test]
+    fn infrastructure_failures_exclude_the_jobs_own() {
+        for r in [
+            "api_failure",
+            "data_integrity_failure",
+            "runner_system_failure",
+            "scheduler_failure",
+            "stuck_or_timeout_failure",
+            "unknown_failure",
+        ] {
+            assert!(is_infrastructure_failure(r), "{r}");
+        }
+        for r in [
+            "script_failure",
+            "job_execution_timeout",
+            "missing_dependency_failure",
+            "",
+        ] {
+            assert!(!is_infrastructure_failure(r), "{r}");
+        }
+    }
+
+    #[test]
+    fn glab_ci_retry_argv_names_the_job_and_project() {
+        assert_eq!(
+            glab_ci_retry_argv(&fork(), 10905398),
+            [
+                "glab",
+                "ci",
+                "retry",
+                "10905398",
+                "-R",
+                "git@salsa.debian.org:michel/paperwm.git"
+            ]
+        );
     }
 
     fn fork() -> GitLabProject {

@@ -47,6 +47,25 @@ timestamp in the same session.
   previous commit's). Per-job progress polls `glab api
   projects/:id/pipelines/<id>/jobs`. glab is spawned with stdin on
   `/dev/null` as a backstop against prompts.
+- **A job's `failure_reason` decides whether it is offered for a
+  retry** (#387): only the reasons that name the infrastructure
+  (`plan::is_infrastructure_failure`), never `script_failure` or
+  `job_execution_timeout`, which a package's own build or a hanging test
+  causes. On salsa, a runner that cannot pull its image (the registry
+  answering 503) reports `runner_system_failure`, so the job log need
+  not be read. Jobs are tracked by id, since a retried job gets a new
+  one, and retries are counted by name. Carrying on without CI is a
+  safety prompt (`confirm_default_no`), offered only when every
+  counted failure is the infrastructure's.
+- **When the GitLab API fails with a temporary error, the watch waits
+  a minute** (`API_BACKOFF`, as salsa's busy page asks) before asking
+  again; any other error (401, 404) ends it at once
+  (`is_transient_api_error`). A retry refused that way ends the round:
+  the jobs agreed to but not sent go out without asking again, once the
+  wait has passed and the pipeline has finished, so a busy server is not
+  sent more while it still runs other jobs. Five refusals in a row give
+  them up. The watch's tests set `DBRANCH_TEST_NO_BACKOFF` to skip the
+  wait; nothing else reads it.
 - **glab guesses the project from the remotes, and guesses `origin`.**
   With an `origin` (team project) and a `fork` remote, `glab api
   projects/:id` and a bare `glab ci list` resolve to `origin` — the

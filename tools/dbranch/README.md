@@ -199,7 +199,7 @@ dbranch update [<branch>] [--stage <list>] [-C <dir>]
     [--with-binaries]
     [--refresh-chroot | --no-refresh-chroot] [--urgency <level>]
     [--dry-run] [--explain] [--quiet]
-dbranch watch-ci [<branch>] [-C <dir>] [--dry-run] [--explain]
+dbranch watch-ci [<branch>] [-C <dir>] [--dry-run] [--explain] [--yes]
 ```
 
 `rebuild` is the main command (below).
@@ -741,7 +741,22 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   makes `dbranch` exit non-zero; `success`/`skipped`/`manual` pass; if
   no pipeline shows up within ~3 minutes it's treated as benign
   (nothing to watch). It also polls the pipeline's jobs and prints each
-  one as it finishes (`✓ build source (build)`, `✗ … — failed`).
+  one as it finishes (`✓ build source (build)`, `✗ … — failed`, with
+  GitLab's failure reason). When the pipeline fails and some of its
+  jobs failed on the CI infrastructure rather than in their own script
+  (a GitLab failure reason such as `runner_system_failure`, which a
+  runner that cannot pull its image also reports), `dbranch` lists them
+  and offers to retry them (`glab ci retry <job>`, default yes), then
+  goes on watching; each job is retried at most twice. `--yes` retries
+  without asking, and without a terminal the `glab ci retry` commands
+  are printed instead. When every failed job failed on the
+  infrastructure and nothing is left to retry, it asks whether to carry
+  on without CI (default no), so the run goes on to its next stages
+  with a warning; never under `--yes` or without a terminal. When the
+  GitLab API answers with a temporary error (503, "busy"), the watch
+  waits a minute and asks again, five times at most; a refused retry
+  stops that round, and the rest are sent once the wait has passed and
+  the pipeline has finished. Any other API error ends the watch at once.
   Before watching, `dbranch` checks `glab auth
   status --hostname <host>` for that instance (glab stores a token per
   host) and fails early with the `glab auth login` command to run if

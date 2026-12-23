@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### dbranch offers to retry CI jobs that failed on the CI infrastructure
+
+When a salsa CI job failed for a reason outside the package, the CI
+watch of `dbranch update` and `dbranch watch-ci` reported the pipeline
+as failed and stopped, and the job had to be retried by hand from the
+web UI. On archlinux-keyring 0~20261204-1 (2026-12-23), every job that
+failed did so on salsa's runners, lintian because the runner could not
+pull its image from salsa's registry. Now a failed job's line shows
+GitLab's failure reason, and when the pipeline fails, the jobs that
+failed on the infrastructure (`runner_system_failure` and the like,
+not `script_failure`) are listed one per line and offered for a retry,
+at most twice each: at a terminal it asks (default yes), `--yes`
+retries, which `watch-ci` gains, and without a terminal the
+`glab ci retry` commands are printed. When every failed job failed on
+the infrastructure and nothing is left to retry, a terminal is asked
+whether to carry on without CI (default no). A temporary API error,
+salsa answering 503 "busy, try again in a minute", no longer ends the
+watch: it waits a minute and asks again, five times at most, and a
+refused retry stops the round, the rest following once the pipeline
+has finished (Resolves #387).
+
 ### dbranch update offers to restore an incomplete upstream import before importing the next
 
 `dbranch update` on a package whose last upstream import was never

@@ -30,6 +30,16 @@ const POLL_INTERVAL: Duration = Duration::from_secs(8);
 const CREATE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Overall safety cap on a single watch so it can't poll forever.
 const WATCH_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+/// How many times one watch retries a CI job that failed on the CI
+/// infrastructure, so a runner that keeps failing ends the watch.
+const MAX_JOB_RETRIES: u32 = 2;
+/// How many pipeline polls in a row may fail (salsa's API answering
+/// 503) before the watch gives up.
+const MAX_POLL_FAILURES: u32 = 5;
+/// How long to wait after the GitLab API failed a request, instead of
+/// [`POLL_INTERVAL`]: salsa's busy page asks to "try again in a
+/// minute".
+const API_BACKOFF: Duration = Duration::from_secs(60);
 /// In `ChrootRefresh::Auto`, refresh a pbuilder base chroot older than
 /// this before building.
 const CHROOT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -594,6 +604,7 @@ pub fn watch_ci(
     ui: &Ui,
     repo: &Path,
     branch: Option<String>,
+    assume_yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let branch = match branch {
         Some(b) => b,
@@ -615,7 +626,7 @@ pub fn watch_ci(
         "Watch the CI pipeline for {branch} ({})",
         sha.get(..8).unwrap_or(&sha)
     ));
-    watch_pipeline(ui, repo, &project, &sha)
+    watch_pipeline(ui, repo, &project, &sha, assume_yes)
 }
 
 /// Apply the PPA-branch packaging adjustments (gbp.conf `debian-branch`
@@ -4166,7 +4177,7 @@ fn push_stage(
     }
     ui.step("Watch the CI pipeline");
     match git::rev_parse(repo, branch) {
-        Some(sha) => watch_pipeline(ui, repo, &project, &sha),
+        Some(sha) => watch_pipeline(ui, repo, &project, &sha, assume_yes),
         None => {
             eprintln!("could not resolve {branch} to a commit; skipping CI watch");
             Ok(())
@@ -4181,12 +4192,17 @@ fn push_stage(
 /// (the post-push race). A `failed`/`canceled` pipeline becomes a
 /// [`StageFailure`] so the run exits non-zero; `success`/`skipped`/
 /// `manual` pass; if no pipeline appears within [`CREATE_TIMEOUT`] it
-/// is reported as benign (nothing to watch).
+/// is reported as benign (nothing to watch). Before a failed pipeline
+/// is reported, the jobs that failed on the CI infrastructure are
+/// offered for a retry ([`retry_infrastructure_failures`]), and the
+/// watch goes on if they are retried. Up to [`MAX_POLL_FAILURES`]
+/// polls in a row may fail before the watch gives up.
 fn watch_pipeline(
     ui: &Ui,
     repo: &Path,
     project: &GitLabProject,
     sha: &str,
+    assume_yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let argv = plan::glab_ci_list_sha_argv(project, sha);
     ui.show_command(&argv);
@@ -4198,17 +4214,29 @@ fn watch_pipeline(
     let short = sha.get(..8).unwrap_or(sha);
     let start = Instant::now();
     let mut last_status = String::new();
-    let mut reported_jobs: HashSet<String> = HashSet::new();
+    let mut reported_jobs: HashSet<i64> = HashSet::new();
+    let mut state = RetryState::default();
+    let mut poll_failures = 0;
     loop {
         let (code, out, err) = ui.run_query(&argv, repo)?;
         if code != 0 {
-            // A real error (auth / host / network), not "no pipeline".
-            return Err(format!(
-                "glab ci list --sha {short} failed: {}",
-                first_nonempty(&err, &out)
-            )
-            .into());
+            // An error (auth / host / network), not "no pipeline". A
+            // few temporary ones in a row are salsa's API failing for a
+            // while; anything else ends the watch at once.
+            poll_failures += 1;
+            let reason = first_nonempty(&err, &out).to_string();
+            if poll_failures >= MAX_POLL_FAILURES || !is_transient_api_error(&reason) {
+                return Err(format!("glab ci list --sha {short} failed: {reason}").into());
+            }
+            eprintln!(
+                "glab ci list --sha {short} failed ({poll_failures} of \
+                 {MAX_POLL_FAILURES} in a row), polling again in {}s: {reason}",
+                api_backoff().as_secs()
+            );
+            sleep(api_backoff());
+            continue;
         }
+        poll_failures = 0;
         let Some(p) = plan::latest_pipeline(&out) else {
             // No pipeline for this commit yet — wait for it to appear.
             if start.elapsed() < CREATE_TIMEOUT {
@@ -4228,8 +4256,72 @@ fn watch_pipeline(
         }
         // Report each job as it finishes (best-effort; the pipeline
         // poll above is the source of truth for pass/fail).
-        report_finished_jobs(ui, repo, project, p.id, &mut reported_jobs);
-        if plan::is_terminal_status(&p.status) {
+        let jobs = report_finished_jobs(ui, repo, project, p.id, &mut reported_jobs);
+        // Retries agreed to but refused by the API go out once the
+        // back-off has passed and the pipeline has finished, so a busy
+        // server is not sent more while it still runs other jobs.
+        if !state.unsent.is_empty() {
+            if plan::is_terminal_status(&p.status) && p.status != "failed" {
+                // Passed after all (retried by hand, say): nothing to send.
+                state.unsent.clear();
+            } else if p.status == "failed" && state.unsent_at.elapsed() >= api_backoff() {
+                let unsent = still_failed(std::mem::take(&mut state.unsent), jobs.as_deref());
+                let (sent, left) = send_retries(ui, repo, project, &unsent, &mut state.counts)?;
+                state.record(p.id, sent, left);
+            }
+            if !state.unsent.is_empty() {
+                sleep(POLL_INTERVAL);
+                continue;
+            }
+        }
+        if !plan::is_terminal_status(&p.status) {
+            state.retried = None;
+        } else if p.status == "failed" && retry_pending(state.retried.as_ref(), jobs.as_deref()) {
+            // The poll still shows the failure the retry answered: the
+            // retried jobs have not shown up in the pipeline yet.
+        } else {
+            if p.status == "failed" {
+                match &jobs {
+                    None if state.api_failures + 1 < MAX_POLL_FAILURES => {
+                        state.api_failures += 1;
+                        eprintln!(
+                            "pipeline {}: could not read its jobs, the GitLab API failing \
+                             ({} of {MAX_POLL_FAILURES} in a row); polling again in {}s",
+                            p.id,
+                            state.api_failures,
+                            api_backoff().as_secs()
+                        );
+                        sleep(api_backoff());
+                        continue;
+                    }
+                    None => {}
+                    Some(jobs) => {
+                        if let Some((sent, left)) = retry_infrastructure_failures(
+                            ui,
+                            repo,
+                            project,
+                            p.id,
+                            jobs,
+                            assume_yes,
+                            &mut state.counts,
+                        )? && state.record(p.id, sent, left)
+                        {
+                            sleep(POLL_INTERVAL);
+                            continue;
+                        }
+                    }
+                }
+                if jobs.as_deref().is_some_and(infrastructure_only)
+                    && carry_on_without_ci(ui, assume_yes)
+                {
+                    eprintln!(
+                        "warning: carrying on although CI did not check {short}: \
+                         pipeline {} failed on the CI infrastructure only",
+                        p.id
+                    );
+                    return Ok(());
+                }
+            }
             return match p.status.as_str() {
                 "failed" | "canceled" => Err(Box::new(crate::ui::StageFailure {
                     command: format!("CI pipeline {} ({})", p.id, p.status),
@@ -4260,6 +4352,10 @@ fn first_nonempty<'a>(a: &'a str, b: &'a str) -> &'a str {
 fn format_job_line(job: &plan::JobInfo) -> String {
     match job.status.as_str() {
         "success" => format!("  ✓ {} ({})", job.name, job.stage),
+        "failed" | "canceled" if !job.failure_reason.is_empty() => format!(
+            "  ✗ {} ({}) — {} ({})",
+            job.name, job.stage, job.status, job.failure_reason
+        ),
         "failed" | "canceled" => format!("  ✗ {} ({}) — {}", job.name, job.stage, job.status),
         other => format!("  • {} ({}) — {}", job.name, job.stage, other),
     }
@@ -4267,35 +4363,322 @@ fn format_job_line(job: &plan::JobInfo) -> String {
 
 /// The progress lines for the jobs in glab's jobs JSON that have
 /// finished since `reported` was last updated, which records them.
-fn newly_finished_jobs(jobs: &str, reported: &mut HashSet<String>) -> Vec<String> {
+fn newly_finished_jobs(jobs: &str, reported: &mut HashSet<i64>) -> Vec<String> {
     plan::parse_jobs(jobs)
         .iter()
-        .filter(|job| plan::is_terminal_status(&job.status) && reported.insert(job.name.clone()))
+        .filter(|job| plan::is_terminal_status(&job.status) && reported.insert(job.id))
         .map(format_job_line)
         .collect()
 }
 
 /// Poll a pipeline's jobs and print each one as it first reaches a
-/// terminal state, tracking which have already been reported.
-/// Best-effort: a failed jobs query is ignored (the pipeline-level
-/// poll drives pass/fail), so transient hiccups don't abort the watch.
+/// terminal state, tracking which have already been reported, and
+/// return them for the retry offer. Best-effort: a failed jobs query
+/// prints nothing and returns `None` (the pipeline-level poll drives
+/// pass/fail), so transient hiccups don't abort the watch.
 fn report_finished_jobs(
     ui: &Ui,
     repo: &Path,
     project: &GitLabProject,
     pipeline_id: i64,
-    reported: &mut HashSet<String>,
-) {
+    reported: &mut HashSet<i64>,
+) -> Option<Vec<plan::JobInfo>> {
     let jobs = plan::glab_pipeline_jobs_argv(project, pipeline_id);
-    let Ok((code, out, _err)) = ui.run_query(&jobs, repo) else {
-        return;
-    };
+    let (code, out, _err) = ui.run_query(&jobs, repo).ok()?;
     if code != 0 {
-        return;
+        return None;
     }
     for line in newly_finished_jobs(&out, reported) {
         eprintln!("{line}");
     }
+    Some(plan::parse_jobs(&out))
+}
+
+/// A tool's multi-line error on one line: its non-empty lines joined
+/// with `; `, leaving out glab's bare `ERROR` and `.` lines.
+fn one_line(error: &str) -> String {
+    error
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "ERROR" && *l != ".")
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Jobs one per line, sorted by name, each with its failure reason.
+fn job_list(jobs: &[&plan::JobInfo]) -> String {
+    let mut jobs = jobs.to_vec();
+    jobs.sort_by_key(|j| j.name.to_lowercase());
+    jobs.iter()
+        .map(|j| format!("  {} ({})\n", j.name, j.failure_reason))
+        .collect()
+}
+
+/// The failed jobs that count toward the pipeline's result.
+fn counted_failures(jobs: &[plan::JobInfo]) -> impl Iterator<Item = &plan::JobInfo> {
+    jobs.iter()
+        .filter(|j| j.status == "failed" && !j.allow_failure)
+}
+
+/// Whether some job failed and every one that counts did so on the CI
+/// infrastructure.
+fn infrastructure_only(jobs: &[plan::JobInfo]) -> bool {
+    let mut failed = counted_failures(jobs).peekable();
+    failed.peek().is_some() && failed.all(|j| plan::is_infrastructure_failure(&j.failure_reason))
+}
+
+/// The failed jobs of a pipeline worth running again: those that
+/// failed on the CI infrastructure, count toward the pipeline's result
+/// and have not been retried [`MAX_JOB_RETRIES`] times yet, sorted by
+/// name.
+fn retryable_jobs<'a>(
+    jobs: &'a [plan::JobInfo],
+    retries: &HashMap<String, u32>,
+) -> Vec<&'a plan::JobInfo> {
+    let mut retry: Vec<&plan::JobInfo> = counted_failures(jobs)
+        .filter(|job| {
+            plan::is_infrastructure_failure(&job.failure_reason)
+                && retries.get(&job.name).copied().unwrap_or(0) < MAX_JOB_RETRIES
+        })
+        .collect();
+    retry.sort_by_key(|j| j.name.to_lowercase());
+    retry
+}
+
+/// [`API_BACKOFF`], or no wait at all under `DBRANCH_TEST_NO_BACKOFF`,
+/// which the watch's tests set so a run takes seconds.
+fn api_backoff() -> Duration {
+    if std::env::var_os("DBRANCH_TEST_NO_BACKOFF").is_some() {
+        Duration::ZERO
+    } else {
+        API_BACKOFF
+    }
+}
+
+/// A job agreed to be retried: its id before the retry, and its name.
+type RetryJob = (i64, String);
+
+/// A round of retries: the ids that went through, and the jobs the API
+/// refused, still to send.
+type RetryRound = (HashSet<i64>, Vec<RetryJob>);
+
+/// What the watch keeps about the retries it made.
+struct RetryState {
+    /// How often each job (by name) has been retried in this watch.
+    counts: HashMap<String, u32>,
+    /// When jobs were last retried and their ids before the retry,
+    /// until the pipeline's jobs no longer list those ids (GitLab lists
+    /// a job's latest attempt), so the failure a retry answered is not
+    /// acted on.
+    retried: Option<(Instant, HashSet<i64>)>,
+    /// Retries agreed to that the API refused, sent again after
+    /// [`api_backoff`] without asking again.
+    unsent: Vec<RetryJob>,
+    unsent_at: Instant,
+    /// Requests the API failed in a row: a jobs query, or a round of
+    /// retries none of which got through.
+    api_failures: u32,
+}
+
+impl Default for RetryState {
+    fn default() -> Self {
+        Self {
+            counts: HashMap::new(),
+            retried: None,
+            unsent: Vec::new(),
+            unsent_at: Instant::now(),
+            api_failures: 0,
+        }
+    }
+}
+
+impl RetryState {
+    /// Record a round of retries: `sent` went through, `left` was
+    /// refused. Returns whether the watch goes on, for the retried jobs
+    /// or the ones still to send; after [`MAX_POLL_FAILURES`] refused
+    /// rounds in a row the rest are given up.
+    fn record(&mut self, pipeline_id: i64, sent: HashSet<i64>, left: Vec<RetryJob>) -> bool {
+        if sent.is_empty() {
+            self.api_failures += 1;
+        } else {
+            self.api_failures = 0;
+            let mut ids = self.retried.take().map(|(_, ids)| ids).unwrap_or_default();
+            ids.extend(&sent);
+            self.retried = Some((Instant::now(), ids));
+        }
+        if !left.is_empty() {
+            let names: Vec<&str> = left.iter().map(|(_, name)| name.as_str()).collect();
+            if self.api_failures >= MAX_POLL_FAILURES {
+                eprintln!(
+                    "pipeline {pipeline_id}: giving up retrying {}, the GitLab API \
+                     refused {MAX_POLL_FAILURES} times in a row",
+                    names.join(", ")
+                );
+            } else {
+                eprintln!(
+                    "pipeline {pipeline_id}: retrying {} again in {}s, the GitLab API \
+                     failing",
+                    names.join(", "),
+                    api_backoff().as_secs()
+                );
+                self.unsent = left;
+                self.unsent_at = Instant::now();
+            }
+        }
+        !sent.is_empty() || !self.unsent.is_empty()
+    }
+}
+
+/// The jobs of `unsent` the pipeline still lists as failed under the
+/// same id; one retried another way since (from the web UI) is
+/// dropped. All of them when the jobs could not be read.
+fn still_failed(unsent: Vec<RetryJob>, jobs: Option<&[plan::JobInfo]>) -> Vec<RetryJob> {
+    let Some(jobs) = jobs else {
+        return unsent;
+    };
+    unsent
+        .into_iter()
+        .filter(|(id, _)| jobs.iter().any(|j| j.id == *id && j.status == "failed"))
+        .collect()
+}
+
+/// Whether a GitLab API error looks temporary (a busy or overloaded
+/// server, a gateway timeout), so that asking again later can work;
+/// an authentication or not-found error does not.
+fn is_transient_api_error(error: &str) -> bool {
+    let error = error.to_lowercase();
+    // The status as glab prints it (`HTTP 503`, `…/retry: 503 failed
+    // to parse`), not digits anywhere: a job id in the URL has some.
+    let status = ["502", "503", "504"].iter().any(|code| {
+        error.contains(&format!("http {code}")) || error.contains(&format!(": {code} "))
+    });
+    status
+        || ["busy", "overloaded", "timed out", "timeout"]
+            .iter()
+            .any(|word| error.contains(word))
+}
+
+/// Send `glab ci retry` for each job in order, stopping at the first
+/// the API refuses with a temporary error ([`is_transient_api_error`]),
+/// so a busy server is not sent the rest at once. A job refused for
+/// another reason is reported and skipped. Returns the ids that went
+/// through and the jobs still to send.
+fn send_retries(
+    ui: &Ui,
+    repo: &Path,
+    project: &GitLabProject,
+    jobs: &[RetryJob],
+    counts: &mut HashMap<String, u32>,
+) -> Result<RetryRound, Box<dyn std::error::Error>> {
+    let mut sent = HashSet::new();
+    for (i, (id, name)) in jobs.iter().enumerate() {
+        let argv = plan::glab_ci_retry_argv(project, *id);
+        crate::ui::eprint_command(&argv);
+        let (code, out, err) = ui.run_query(&argv, repo)?;
+        if code == 0 {
+            *counts.entry(name.clone()).or_insert(0) += 1;
+            sent.insert(*id);
+            continue;
+        }
+        let error = first_nonempty(&err, &out);
+        eprintln!("could not retry {name}: {}", one_line(error));
+        if is_transient_api_error(error) {
+            return Ok((sent, jobs[i..].to_vec()));
+        }
+    }
+    Ok((sent, Vec::new()))
+}
+
+/// Whether the failure a poll shows is still the one a retry answered:
+/// within [`CREATE_TIMEOUT`] of the retry, while the pipeline's jobs
+/// still list a retried job's old id or a job not finished yet (a
+/// retry queued while the pipeline's status still says failed), or
+/// could not be read.
+fn retry_pending(
+    retried: Option<&(Instant, HashSet<i64>)>,
+    jobs: Option<&[plan::JobInfo]>,
+) -> bool {
+    let Some((at, ids)) = retried else {
+        return false;
+    };
+    at.elapsed() < CREATE_TIMEOUT
+        && jobs.is_none_or(|jobs| {
+            jobs.iter()
+                .any(|j| ids.contains(&j.id) || !plan::is_terminal_status(&j.status))
+        })
+}
+
+/// Whether to treat a pipeline that failed only on the CI
+/// infrastructure as passed, so a run goes on to its next stages.
+/// Asked at a terminal, defaulting to no; never under `--yes` or
+/// without a terminal, where an unchecked commit stays a failure.
+fn carry_on_without_ci(ui: &Ui, assume_yes: bool) -> bool {
+    if assume_yes || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        return false;
+    }
+    ui.confirm_default_no(
+        "Every failed job failed on the CI infrastructure, so CI has not checked \
+         this commit. Carry on without it?",
+    )
+}
+
+/// When a pipeline failed, offer to retry the jobs that failed on the
+/// CI infrastructure (a runner fault, a registry answering 503) rather
+/// than in their own script. Asks at a terminal, defaulting to yes;
+/// `--yes` retries without asking; otherwise prints the
+/// `glab ci retry` commands. Returns, when retries were agreed to, the
+/// ids that went through and the jobs the API refused, still to send.
+#[allow(clippy::too_many_arguments)]
+fn retry_infrastructure_failures(
+    ui: &Ui,
+    repo: &Path,
+    project: &GitLabProject,
+    pipeline_id: i64,
+    jobs: &[plan::JobInfo],
+    assume_yes: bool,
+    counts: &mut HashMap<String, u32>,
+) -> Result<Option<RetryRound>, Box<dyn std::error::Error>> {
+    let retry = retryable_jobs(jobs, counts);
+    if retry.is_empty() {
+        if infrastructure_only(jobs) {
+            eprintln!(
+                "pipeline {pipeline_id}: these jobs failed on the CI infrastructure \
+                 and were retried {MAX_JOB_RETRIES} times already:"
+            );
+            let failed: Vec<&plan::JobInfo> = counted_failures(jobs).collect();
+            eprint!("{}", job_list(&failed));
+        }
+        return Ok(None);
+    }
+    eprintln!(
+        "pipeline {pipeline_id}: these jobs failed on the CI infrastructure, \
+         not in their own scripts:"
+    );
+    eprint!("{}", job_list(&retry));
+    let others: Vec<&plan::JobInfo> = counted_failures(jobs)
+        .filter(|j| !retry.iter().any(|r| r.id == j.id))
+        .collect();
+    if !others.is_empty() {
+        eprintln!(
+            "and these stay failed, having failed for another reason or been \
+             retried {MAX_JOB_RETRIES} times already:"
+        );
+        eprint!("{}", job_list(&others));
+    }
+    if !assume_yes {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            eprintln!("to run them again:");
+            for j in &retry {
+                crate::ui::eprint_command(&plan::glab_ci_retry_argv(project, j.id));
+            }
+            return Ok(None);
+        }
+        if !ui.confirm(&format!("Retry {} job(s)?", retry.len())) {
+            return Ok(None);
+        }
+    }
+    let agreed: Vec<RetryJob> = retry.iter().map(|j| (j.id, j.name.clone())).collect();
+    Ok(Some(send_retries(ui, repo, project, &agreed, counts)?))
 }
 
 /// Check out an existing target branch: a local one directly, or a
@@ -5883,6 +6266,8 @@ mod tests {
             name: "build source".to_string(),
             stage: "build".to_string(),
             status: status.to_string(),
+            failure_reason: String::new(),
+            allow_failure: false,
         };
         assert_eq!(format_job_line(&job("success")), "  ✓ build source (build)");
         assert_eq!(
@@ -6459,14 +6844,14 @@ mod tests {
     #[test]
     fn watch_ci_dry_run_with_explicit_branch() {
         let dir = setup();
-        watch_ci(&ui_dry(), dir.path(), Some("noble".to_string())).unwrap();
+        watch_ci(&ui_dry(), dir.path(), Some("noble".to_string()), false).unwrap();
     }
 
     #[test]
     fn watch_ci_dry_run_defaults_to_current_branch() {
         let dir = setup();
         // setup() leaves debian/unstable checked out.
-        watch_ci(&ui_dry(), dir.path(), None).unwrap();
+        watch_ci(&ui_dry(), dir.path(), None, false).unwrap();
     }
 
     #[test]
@@ -7301,5 +7686,183 @@ E: damo: an-error\n";
             ["  ✗ lintian (test) — failed"]
         );
         assert!(newly_finished_jobs("not json", &mut reported).is_empty());
+    }
+
+    #[test]
+    fn a_retried_job_is_reported_again_when_it_finishes() {
+        let mut reported = HashSet::new();
+        let failed = r#"[{"id": 1, "name": "lintian", "stage": "test", "status": "failed",
+            "failure_reason": "runner_system_failure"}]"#;
+        assert_eq!(
+            newly_finished_jobs(failed, &mut reported),
+            ["  ✗ lintian (test) — failed (runner_system_failure)"]
+        );
+        // GitLab gives the retry a new id.
+        let retried = r#"[{"id": 2, "name": "lintian", "stage": "test", "status": "success"}]"#;
+        assert_eq!(
+            newly_finished_jobs(retried, &mut reported),
+            ["  ✓ lintian (test)"]
+        );
+    }
+
+    #[test]
+    fn one_line_joins_glabs_error_lines() {
+        // glab's error for a job retry salsa's API queue timed out on
+        // (2026-12-23).
+        let error = "ERROR\n\n  POST https://salsa.debian.org/api/v4/projects/\
+            michel%2Farchlinux-keyring/jobs/10905367/retry: 503 failed to parse\n  \
+            unknown error format: The site is busy right now. Please try again in a \
+            minute.\n\n  Reason: origin overloaded (queue timeout, salsa_godard)\n  \
+            XID: 49156257\n  .\n";
+        assert_eq!(
+            one_line(error),
+            "POST https://salsa.debian.org/api/v4/projects/michel%2Farchlinux-keyring/\
+             jobs/10905367/retry: 503 failed to parse; unknown error format: The site \
+             is busy right now. Please try again in a minute.; Reason: origin \
+             overloaded (queue timeout, salsa_godard); XID: 49156257"
+        );
+        assert_eq!(one_line("plain"), "plain");
+    }
+
+    #[test]
+    fn retryable_jobs_are_the_runner_failures_of_salsa_pipeline_1246279() {
+        let jobs = plan::parse_jobs(plan::tests::SALSA_RUNNER_FAILURES);
+        let names: Vec<&str> = retryable_jobs(&jobs, &HashMap::new())
+            .iter()
+            .map(|j| j.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "autopkgtest",
+                "blhc",
+                "build i386",
+                "debrebuild",
+                "lintian",
+                "piuparts",
+                "test-uscan"
+            ]
+        );
+    }
+
+    #[test]
+    fn transient_api_errors_are_the_busy_and_gateway_ones() {
+        for e in [
+            "glab: HTTP 503",
+            "POST …/retry: 503 failed to parse; Reason: origin overloaded (queue timeout, \
+             salsa_godard)",
+            "The site is busy right now. Please try again in a minute.",
+            "glab: HTTP 502 Bad Gateway",
+            "dial tcp: i/o timeout",
+        ] {
+            assert!(is_transient_api_error(e), "{e}");
+        }
+        for e in [
+            "glab: HTTP 401 Unauthorized",
+            "404 Project Not Found",
+            "POST https://salsa.debian.org/api/v4/projects/michel%2Fx/jobs/11503021/retry: \
+             403 Forbidden",
+        ] {
+            assert!(!is_transient_api_error(e), "{e}");
+        }
+    }
+
+    #[test]
+    fn still_failed_drops_a_job_retried_another_way() {
+        let jobs = plan::parse_jobs(
+            r#"[{"id": 3, "name": "blhc", "status": "failed"},
+                {"id": 9, "name": "test-uscan", "status": "success"}]"#,
+        );
+        let unsent = vec![(3, "blhc".to_string()), (5, "test-uscan".to_string())];
+        assert_eq!(
+            still_failed(unsent.clone(), Some(&jobs)),
+            [(3, "blhc".to_string())]
+        );
+        assert_eq!(still_failed(unsent.clone(), None), unsent);
+    }
+
+    #[test]
+    fn a_refused_round_keeps_the_rest_and_gives_up_after_five() {
+        let mut state = RetryState::default();
+        let left = vec![(3, "blhc".to_string())];
+        // lintian went through, blhc was refused: both keep the watch going.
+        assert!(state.record(1, HashSet::from([1]), left.clone()));
+        assert_eq!(state.unsent, left);
+        assert_eq!(state.api_failures, 0);
+        assert!(state.retried.as_ref().unwrap().1.contains(&1));
+        // Refused again and again: after five in a row it is given up.
+        for _ in 0..MAX_POLL_FAILURES - 1 {
+            state.unsent.clear();
+            assert!(state.record(1, HashSet::new(), left.clone()));
+        }
+        state.unsent.clear();
+        assert!(!state.record(1, HashSet::new(), left));
+        assert!(state.unsent.is_empty());
+    }
+
+    #[test]
+    fn a_retry_is_pending_while_the_jobs_list_its_old_ids() {
+        let jobs = |json: &str| plan::parse_jobs(json);
+        let retried = (Instant::now(), HashSet::from([10905398]));
+        let old = jobs(r#"[{"id": 10905398, "name": "lintian", "status": "failed"}]"#);
+        let new = jobs(r#"[{"id": 10905420, "name": "lintian", "status": "failed"}]"#);
+        assert!(retry_pending(Some(&retried), Some(&old)));
+        assert!(retry_pending(Some(&retried), None));
+        // The retry's attempt already failed: act on it at once.
+        assert!(!retry_pending(Some(&retried), Some(&new)));
+        // Queued while the pipeline still says failed: wait for it.
+        let queued = jobs(r#"[{"id": 10905420, "name": "lintian", "status": "pending"}]"#);
+        assert!(retry_pending(Some(&retried), Some(&queued)));
+        assert!(!retry_pending(None, Some(&old)));
+        let long_ago = (Instant::now() - CREATE_TIMEOUT, HashSet::from([10905398]));
+        assert!(!retry_pending(Some(&long_ago), Some(&old)));
+    }
+
+    #[test]
+    fn infrastructure_only_needs_every_counted_failure_to_be_the_runners() {
+        let jobs = |json: &str| plan::parse_jobs(json);
+        assert!(infrastructure_only(&jobs(
+            plan::tests::SALSA_RUNNER_FAILURES
+        )));
+        // A script failure means CI did check the package.
+        assert!(!infrastructure_only(&jobs(
+            r#"[{"id": 1, "name": "lintian", "status": "failed",
+                 "failure_reason": "runner_system_failure"},
+                {"id": 2, "name": "build", "status": "failed",
+                 "failure_reason": "script_failure"}]"#
+        )));
+        // An optional job's script failure doesn't count.
+        assert!(infrastructure_only(&jobs(
+            r#"[{"id": 1, "name": "lintian", "status": "failed",
+                 "failure_reason": "runner_system_failure"},
+                {"id": 2, "name": "reprotest", "status": "failed",
+                 "failure_reason": "script_failure", "allow_failure": true}]"#
+        )));
+        // Nothing failed: nothing to carry on past.
+        assert!(!infrastructure_only(&jobs(
+            r#"[{"id": 1, "name": "build", "status": "success"}]"#
+        )));
+    }
+
+    #[test]
+    fn retryable_jobs_leave_script_and_optional_failures_and_spent_retries() {
+        let jobs = plan::parse_jobs(
+            r#"[
+            {"id": 1, "name": "build", "status": "failed", "failure_reason": "script_failure"},
+            {"id": 2, "name": "reprotest", "status": "failed",
+             "failure_reason": "runner_system_failure", "allow_failure": true},
+            {"id": 3, "name": "lintian", "status": "failed",
+             "failure_reason": "runner_system_failure"},
+            {"id": 4, "name": "blhc", "status": "failed",
+             "failure_reason": "stuck_or_timeout_failure"},
+            {"id": 5, "name": "piuparts", "status": "success"}
+        ]"#,
+        );
+        let retries = HashMap::from([("lintian".to_string(), MAX_JOB_RETRIES)]);
+        let names: Vec<&str> = retryable_jobs(&jobs, &retries)
+            .iter()
+            .map(|j| j.name.as_str())
+            .collect();
+        assert_eq!(names, ["blhc"]);
     }
 }
