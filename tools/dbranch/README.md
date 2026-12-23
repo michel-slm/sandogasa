@@ -396,6 +396,17 @@ that upstream version already next to the repo — a `-2` — is noted and
 the step skipped, with no command). The
 upstream remote is never a push candidate.
 
+Before importing a tarball, the import stage checks that the last
+import, of the top changelog version's upstream, is complete: what
+`fixup` restores (its upstream tag, the upstream branch at it, the
+`pristine-tar` entry). The new upstream is imported on top of it, so
+when something is missing here and on the remote, the stage lists it
+and offers to restore it first, as `fixup` does; it asks at a terminal
+(default yes) and restores under `--yes`. Without a terminal it stops,
+naming `dbranch fixup`; declined, the import goes on with a warning.
+The tag stage then pushes the restored branches with the new release,
+and prints the `git push <remote> tag <tag>` the restored tag needs.
+
 That changelog entry is generated *from* the commits since the last
 one, which puts its place in a session at the end rather than the
 beginning: adopt the packaging, fix it up — maintainer,

@@ -216,7 +216,13 @@ timestamp in the same session.
     `fixup` run for another reason works offline; when it is needed and
     can't be picked, `fixup` stops rather than make refs the remote may
     already hold with other hashes, which the tag stage's push would
-    then be refused.
+    then be refused;
+  - `update`'s import stage runs the same restore first, asking
+    (`RestoreFor::Update`), since `gbp import-orig` builds the new
+    upstream commit on the upstream branch as it is (#384). Its tag
+    stage pushes only the new release's tags, so the restored one is
+    printed as a `git push` rather than added to that push, which
+    stays what a release consists of.
 - **The tag stage names tags the way gbp does**, to see whether the
   Debian tag already tags HEAD (a rerun after a failed push) and
   whether the upstream tag exists. `gbpconf::version_to_tag` ports

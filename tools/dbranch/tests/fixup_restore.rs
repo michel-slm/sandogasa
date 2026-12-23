@@ -171,7 +171,7 @@ fn stubs(state: &Path) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let calls = state.join("calls");
     let calls = calls.display();
-    for name in ["gbp", "pristine-tar"] {
+    for name in ["gbp", "pristine-tar", "uscan"] {
         sandogasa_config::test_support::install_stand_in(
             &dir.path().join(name),
             &format!(
@@ -211,9 +211,20 @@ fn which(name: &str) -> PathBuf {
 /// Run `dbranch fixup` with `args`, returning success, the output and
 /// the stubs' calls.
 fn fixup(dir: &tempfile::TempDir, args: &[&str]) -> (bool, String, String) {
+    run(dir, "fixup", args)
+}
+
+/// Run `dbranch update --stage import` with `args`, the same way.
+fn update(dir: &tempfile::TempDir, args: &[&str]) -> (bool, String, String) {
+    let mut all = vec!["--stage", "import"];
+    all.extend_from_slice(args);
+    run(dir, "update", &all)
+}
+
+fn run(dir: &tempfile::TempDir, command: &str, args: &[&str]) -> (bool, String, String) {
     let bin = stubs(dir.path());
     let out = Command::new(env!("CARGO_BIN_EXE_dbranch"))
-        .args(["--no-defaults", "fixup"])
+        .args(["--no-defaults", command])
         .args(args)
         .current_dir(dir.path().join("pkg"))
         .env("PATH", bin.path())
@@ -609,4 +620,99 @@ fn without_a_terminal_a_missing_orig_stops_with_the_download_commands() {
     assert!(!calls.contains("pristine-tar"), "{calls}");
     let p = &dir.path().join("pkg");
     assert!(git_out(p, &["rev-parse", "-q", "--verify", "upstream/1.0"]).is_none());
+}
+
+#[test]
+fn an_update_without_a_terminal_stops_before_importing_on_an_incomplete_import() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let (ok, out, calls) = update(&dir, &[]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("the import of upstream 1.0 is incomplete (the tag upstream/1.0, "),
+        "{out}"
+    );
+    assert!(out.contains("restore it first (dbranch fixup)"), "{out}");
+    assert!(!calls.contains("import-orig"), "{calls}");
+    let p = &dir.path().join("pkg");
+    assert!(git_out(p, &["rev-parse", "-q", "--verify", "upstream/1.0"]).is_none());
+}
+
+#[test]
+fn an_update_with_yes_restores_the_last_import_then_imports() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let (ok, out, calls) = update(&dir, &["--yes"]);
+    assert!(ok, "{out}");
+    let p = &dir.path().join("pkg");
+    assert_eq!(
+        git_out(p, &["rev-parse", "upstream/1.0^{commit}"]),
+        Some(upstream_commit(&dir))
+    );
+    // Restored first, then the new upstream imported on top.
+    let restored = calls.find("pristine-tar commit").expect(&calls);
+    let imported = calls.find("gbp import-orig --uscan").expect(&calls);
+    assert!(restored < imported, "{calls}");
+    // The release's push leaves the old tag out, so it is named.
+    assert!(
+        out.contains("not upstream/1.0: git push origin tag upstream/1.0"),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_update_dry_run_narrates_the_restore_before_the_import() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let (ok, out, calls) = update(&dir, &["--dry-run"]);
+    assert!(ok, "{out}");
+    let tag = out
+        .find("git tag -a -m 'Upstream version 1.0'")
+        .expect(&out);
+    let import = out.find("gbp import-orig --uscan").expect(&out);
+    assert!(tag < import, "{out}");
+    assert!(calls.is_empty(), "{calls}");
+}
+
+#[test]
+fn an_update_on_a_complete_import_just_imports() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let (ok, out, _) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    let p = &dir.path().join("pkg");
+    git(p, &["checkout", "-q", "--orphan", "pristine-tar"]);
+    git(p, &["rm", "-rq", "--cached", "."]);
+    std::fs::write(p.join("damo_1.0.orig.tar.gz.delta"), "x\n").unwrap();
+    git(p, &["add", "damo_1.0.orig.tar.gz.delta"]);
+    git(p, &["commit", "-qm", "pristine-tar data"]);
+    git(p, &["switch", "-q", "-f", "main"]);
+    std::fs::remove_file(dir.path().join("calls")).unwrap();
+    let (ok, out, calls) = update(&dir, &[]);
+    assert!(ok, "{out}");
+    assert!(!out.contains("Restore"), "{out}");
+    assert!(calls.starts_with("gbp import-orig --uscan"), "{calls}");
+}
+
+#[test]
+fn an_update_that_imports_the_last_upstream_afresh_names_its_tag_push() {
+    // No merge names the tag, so the restore imports the tarball.
+    let dir = fixture();
+    let p = &dir.path().join("pkg");
+    git(p, &["branch", "upstream", "main~2"]);
+    let (ok, out, calls) = update(&dir, &["--yes"]);
+    assert!(ok, "{out}");
+    let restored = calls.find("gbp import-orig --no-merge").expect(&calls);
+    let imported = calls.find("gbp import-orig --uscan").expect(&calls);
+    assert!(restored < imported, "{calls}");
+    assert!(
+        out.contains("not upstream/1.0: git push origin tag upstream/1.0"),
+        "{out}"
+    );
+    // And fixup says how to publish it, too.
+    let dir = fixture();
+    git(&dir.path().join("pkg"), &["branch", "upstream", "main~2"]);
+    let (ok, out, _) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    assert!(out.contains("dbranch update --stage tag"), "{out}");
 }

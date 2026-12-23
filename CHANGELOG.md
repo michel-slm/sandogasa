@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### dbranch update offers to restore an incomplete upstream import before importing the next
+
+`dbranch update` on a package whose last upstream import was never
+pushed imported the new upstream on top of what was there. On
+archlinux-keyring before 2026-12-23, whose `upstream` branch was at
+0~20260727 while `main` had merged 0~20260909, the next import's
+upstream commit would have been a child of 0~20260727, leaving
+0~20260909 out of the upstream branch's history, and `pristine-tar`
+would still have lacked its tarball. Before importing a tarball, the
+import stage now checks the last import, the top changelog version's,
+and when its tag, upstream branch or `pristine-tar` entry is missing
+here and on the remote, offers to restore them the way `dbranch fixup`
+does (#380): at a terminal it asks (default yes), under `--yes` it
+restores, and without a terminal it stops, naming `dbranch fixup`. The
+restored tag isn't part of the new release's push, so the run prints
+the `git push` for it (Resolves #384).
+
 ### dbranch fixup restores an upstream import that was never pushed
 
 A package whose maintainer imported a new upstream but never pushed

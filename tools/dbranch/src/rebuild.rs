@@ -659,7 +659,7 @@ pub fn fixup(
             }
             ensure_salsa_ci(ui, repo, target, true)?;
             ensure_upstream_branch(ui, repo)?;
-            restore_upstream(ui, repo, target, remote)?;
+            restore_upstream(ui, repo, target, remote, RestoreFor::Fixup)?;
             continue;
         }
         let remote = resolve_remote(ui, repo, target, remote, None)?;
@@ -805,13 +805,19 @@ pub fn update(
         check_before_tagged_run(ui, repo, &remote, &branch, opts.stages, opts.stages.import)?;
     }
     if opts.stages.import {
+        let remote = match remote.is_empty() {
+            true => opts.remote.as_deref(),
+            false => Some(remote.as_str()),
+        };
         import_stage(
             ui,
             repo,
             &branch,
+            remote,
             upstream_git.as_ref(),
             opts.upstream_version.as_deref(),
             &opts.urgency,
+            opts.assume_yes,
         )?;
     } else if opts.stages.any_tail() {
         ensure_on_branch(ui, repo, &branch)?;
@@ -972,13 +978,20 @@ fn suggest_upstreaming(repo: &Path, branch: &str, upstream_git: Option<&Upstream
 /// The import stage: get onto the Debian branch, pull and import the
 /// new upstream (`gbp import-orig --uscan --pristine-tar`), and write
 /// the new-version changelog entry (`gbp dch -c -R`).
+///
+/// The new upstream goes on top of the last import, so what that
+/// import left out (see [`restore_upstream`]) is offered first, looked
+/// for on `remote`.
+#[allow(clippy::too_many_arguments)]
 fn import_stage(
     ui: &Ui,
     repo: &Path,
     branch: &str,
+    remote: Option<&str>,
     upstream_git: Option<&UpstreamGit>,
     upstream_version: Option<&str>,
     urgency: &str,
+    assume_yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     ensure_on_branch(ui, repo, branch)?;
     // Packaged from upstream's git: merge the release tag instead of
@@ -986,6 +999,7 @@ fn import_stage(
     if let Some(up) = upstream_git {
         return upstream::merge_release(ui, repo, up, upstream_version, urgency);
     }
+    restore_upstream(ui, repo, branch, remote, RestoreFor::Update { assume_yes })?;
     ui.step(&format!("Import the new upstream release onto {branch}"));
     import_orig(ui, repo)?;
     ui.step("Generate the new-version changelog entry");
@@ -1487,6 +1501,19 @@ fn ensure_upstream_branch(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// Who [`restore_upstream`] runs for, which sets whether it asks first
+/// and what it says after.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RestoreFor {
+    /// `dbranch fixup`, asked to restore: it goes ahead.
+    Fixup,
+    /// `dbranch update`, before importing the next upstream on top of
+    /// an incomplete import: it asks at a terminal (default yes), goes
+    /// ahead under `--yes` or a dry run, and otherwise stops, naming
+    /// `dbranch fixup`. Declined, the update goes on with a warning.
+    Update { assume_yes: bool },
+}
+
 /// Restore what the top changelog version's upstream import left out
 /// of this repository: the upstream tag, the upstream branch at it, and
 /// the `pristine-tar` entry for the orig tarball, without touching the
@@ -1510,11 +1537,15 @@ fn ensure_upstream_branch(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error
 /// Only when no merge names the tag is the tarball imported afresh,
 /// with `gbp import-orig --no-merge`. A package packaged from
 /// upstream's git takes its tags from upstream and is left alone.
+///
+/// From `update` (`purpose`), before the next upstream is imported on
+/// top, it asks first (see [`RestoreFor`]).
 fn restore_upstream(
     ui: &Ui,
     repo: &Path,
     branch: &str,
     remote: Option<&str>,
+    purpose: RestoreFor,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (package, version) = top_package_version(repo)?;
     if !version.contains('-') || upstream::detect(repo, None)?.is_some() {
@@ -1590,6 +1621,34 @@ fn restore_upstream(
          missing {where}: {}",
         missing.join(", ")
     ));
+    // fixup's own --remote, for the commands this prints.
+    let flag = match (explicit, &remote) {
+        (Some(r), _) => format!(" --remote {r}"),
+        (None, None) => " --remote <remote>".to_string(),
+        (None, Some(_)) => String::new(),
+    };
+    let assume_yes = match purpose {
+        RestoreFor::Fixup => false,
+        RestoreFor::Update { assume_yes } => assume_yes,
+    };
+    if matches!(purpose, RestoreFor::Update { .. }) && !ui.dry_run && !assume_yes {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            return Err(format!(
+                "the import of upstream {upstream_version} is incomplete ({}), and the \
+                 next one would be imported on top of it; restore it first (dbranch \
+                 fixup{flag}), or pass --yes to have this run do it",
+                missing.join(", ")
+            )
+            .into());
+        }
+        if !ui.confirm("Restore them before importing the new upstream?") {
+            eprintln!(
+                "warning: importing on top of the incomplete import of upstream \
+                 {upstream_version}; dbranch fixup{flag} restores it"
+            );
+            return Ok(());
+        }
+    }
 
     let needs_orig = commit.is_none() || tag_commit.is_none() || !has_pristine_tar;
     let orig = match needs_orig {
@@ -1598,6 +1657,7 @@ fn restore_upstream(
             repo,
             &package,
             &upstream_version,
+            assume_yes,
         )?),
         false => None,
     };
@@ -1620,7 +1680,9 @@ fn restore_upstream(
             "No merge on {branch} names {tag}: import the tarball onto {upstream}, \
              leaving {branch} alone"
         ));
-        return ui.run_required(&plan::gbp_import_orig_no_merge_argv(&orig), repo);
+        ui.run_required(&plan::gbp_import_orig_no_merge_argv(&orig), repo)?;
+        restored_note(purpose, &flag, remote.as_deref(), &tag, true);
+        return Ok(());
     };
     let date = git::commit_date_raw(repo, &commit).ok_or("no commit date")?;
 
@@ -1663,18 +1725,38 @@ fn restore_upstream(
         ));
         ui.run_required(&plan::pristine_tar_commit_argv(orig, &tag, &date), repo)?;
     }
-    // The tag stage picks the remote the way this did, unless one was
-    // given or none was found.
-    let flag = match (explicit, &remote) {
-        (Some(r), _) => format!(" --remote {r}"),
-        (None, None) => " --remote <remote>".to_string(),
-        (None, Some(_)) => String::new(),
-    };
-    eprintln!(
-        "note: to publish them, and the Debian tag if it is missing too: \
-         dbranch update --stage tag{flag}"
+    restored_note(
+        purpose,
+        &flag,
+        remote.as_deref(),
+        &tag,
+        tag_commit.is_none(),
     );
     Ok(())
+}
+
+/// What [`restore_upstream`] says once it has restored, on either path:
+/// how to publish what it made. `flag` is `--remote` as given to fixup,
+/// `remote` the one looked at, and `tagged` whether `tag` was made.
+fn restored_note(purpose: RestoreFor, flag: &str, remote: Option<&str>, tag: &str, tagged: bool) {
+    match purpose {
+        // The tag stage picks the remote the way this did, unless one
+        // was given or none was found.
+        RestoreFor::Fixup => eprintln!(
+            "note: to publish them, and the Debian tag if it is missing too: \
+             dbranch update --stage tag{flag}"
+        ),
+        // The new release's push takes the branches along, but only its
+        // own tags.
+        RestoreFor::Update { .. } if tagged => {
+            let push = remote.unwrap_or("<remote>");
+            eprintln!(
+                "note: the tag stage pushes the branches with the new release, but \
+                 not {tag}: git push {push} tag {tag}"
+            )
+        }
+        RestoreFor::Update { .. } => {}
+    }
 }
 
 /// The orig tarball to restore from: the archive's, downloaded and
@@ -1687,6 +1769,7 @@ fn archive_orig_for_restore(
     repo: &Path,
     package: &str,
     upstream_version: &str,
+    assume_yes: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let archives = archive_origs(ui, repo, OrigFor::Restore)?;
     if archives.is_empty() && !ui.dry_run {
@@ -1695,7 +1778,7 @@ fn archive_orig_for_restore(
              so the local one is used"
         );
     }
-    ensure_archive_orig(ui, repo, false, &archives, OrigFor::Restore)?;
+    ensure_archive_orig(ui, repo, assume_yes, &archives, OrigFor::Restore)?;
     match orig_tarball(repo, package, upstream_version) {
         Some(path) => Ok(format!(
             "../{}",
