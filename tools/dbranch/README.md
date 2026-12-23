@@ -191,7 +191,7 @@ dbranch rebuild [<branch>...] [--stage <list>] [-C <dir>]
     [--yes] [--include-eol]
     [--dry-run] [--explain] [--quiet]
 dbranch update [<branch>] [--stage <list>] [-C <dir>]
-    [--build-suite <suite>] [--upstream-remote <name>]
+    [--build-suite <suite>] [--remote <name>] [--upstream-remote <name>]
     [--upstream-version <v>] [--nowait] [--yes]
     [--upload-target <host> | --debusine <name>]
     [--debusine-project <project>] [--delayed <days>|none]
@@ -415,7 +415,8 @@ lives on a fork. `dbranch` resolves it per branch: `--remote <name>` if
 given; else the remote the branch pushes to or tracks; else the one
 remote already holding `<remote>/<branch>`; else the only configured
 remote. When several remotes could hold a new branch it asks which (a
-non-interactive run errors out and asks for `--remote`). A branch it
+non-interactive run errors out and asks for `--remote`; `update` takes
+it too, for its `push` and `tag` stages). A branch it
 creates records the choice as `branch.<name>.pushRemote`, so later
 stages and runs do not ask again. glab is pointed at that remote's
 project explicitly, so the CI watch and the CI settings follow the
@@ -818,7 +819,38 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   `debuild -S` leaves (or run `dh clean` when the tree holds anything
   else), so `gbp tag` sees a clean tree, then `gbp tag`, which
   derives the version from `debian/changelog` and gbp's `debian-tag`
-  format. Runs after `upload`. **Opt-in** — not part of `all`.
+  format, then push it to the packaging remote in one `git push`: the
+  Debian tag, the upstream tag, and those of the Debian branch, the
+  upstream branch (up to the upstream tag) and `pristine-tar` (when
+  gbp.conf turns it on) that the remote lacks or has an older commit
+  of. Runs after `upload`. **Opt-in** — not part of `all`.
+  - An `UNRELEASED` top entry stops the stage before anything runs:
+    release it (`dch -r ''`) and commit first.
+  - Before tagging, it runs `git fetch --tags <remote>` and stops if
+    the remote's Debian branch has commits the local one lacks: merge
+    or rebase onto them first. A run that also imports, merges,
+    builds or uploads checks this before its first stage too.
+  - The upstream branch, and `pristine-tar` when gbp.conf turns it on,
+    are then tracked (`git branch --track`) when only the remote has
+    them, as after a plain `git clone`, or fast-forwarded
+    (`git fetch <remote> <b>:<b>`) when behind; one that has diverged
+    stops the stage.
+  - A Debian tag already on HEAD is not made again, so rerunning
+    `--stage tag` after a failed push only pushes. Then a remote
+    Debian branch with commits on top of the release is fine: it is
+    left as it is, and the rest is pushed. A tag of that name on
+    another commit stops the stage: delete it if it was never pushed,
+    or release a new version.
+  - A branch the remote has past the release, such as the upstream
+    branch of a backport, is left as the remote has it. An upstream
+    branch or tag that exists neither locally nor on the remote is
+    left out, with a warning.
+  - An NMU is tagged, but its push is printed rather than run, since
+    the remote is the maintainer's repository; it needs no packaging
+    remote.
+  - After an upload, a failed tag or push is a warning, and the rest
+    of the run goes on (an NMU's follow-up, a bulk rebuild's next
+    targets); the run then exits with an error listing it.
 - **`all`** — `merge`, `build`, `lint`, `push` (not `upload`/`tag`,
   which are deliberate publish/release steps).
 

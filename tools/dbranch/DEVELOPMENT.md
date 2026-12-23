@@ -126,6 +126,80 @@ timestamp in the same session.
 - **`gbp tag` refuses a dirty tree**, and `debuild -S` leaves a
   generated `debian/files`, so the `tag` stage removes it first. It
   runs `dh clean` only when the tree holds something else.
+- **The tag stage ends with a push of the release**, because the push
+  stage only sends the branch it built: the Debian tag, the upstream
+  tag, `upstream` and `pristine-tar` stayed local until someone pushed
+  them by hand, and a later contributor found them missing (#379).
+  It pushes what `gbp push` (0.9.43, `gbp/scripts/push.py`) would: the
+  Debian tag and branch, the upstream tag and the upstream branch up
+  to it, and `pristine-tar` when gbp.conf turns it on.
+- **The push is one `git push` the stage composes, not `gbp push`**,
+  which pushes each ref on its own (`do_push`) and exits 1 on the
+  first refusal, and refuses for cases the stage has to handle:
+  - it resolves the upstream branch and tag before pushing anything,
+    so either one missing locally, as after a plain `git clone`, stops
+    the whole push (`get_push_src`);
+  - it pushes each branch up to its tag, a rewind git refuses once
+    the remote's branch is past it: someone pushed on top of the
+    Debian branch, or the remote's upstream branch belongs to a later
+    release (a backport, or upstream's own mainline);
+  - it leaves out a `pristine-tar` commit the remote already has only
+    when pushing to the remote the Debian branch tracks, and otherwise
+    pushes it again, a rewind once the remote's has later entries.
+  So `release_refspecs` pushes a branch only when the remote lacks it
+  or has an ancestor of the commit pushed, and always the tags: git
+  leaves a tag the remote has alone and refuses one of that name on
+  another commit. The upstream branch goes up to the upstream tag
+  (`<tag>^{commit}:refs/heads/<branch>`), as gbp pushes it.
+- **The tag stage brings the release's branches in first, with git
+  rather than `gbp pull --track-missing`.** After
+  `git fetch --tags <remote>`, it stops if `<remote>`'s Debian branch
+  has commits HEAD lacks, then tracks the upstream branch and
+  `pristine-tar` (when gbp.conf turns it on) where only the remote has
+  them, fast-forwards them where behind, and stops where they have
+  diverged. What is still missing is left out of the push, with a
+  warning. `gbp pull` (0.9.43, `gbp/scripts/pull.py`) did not fit
+  three ways:
+  - `--track-missing` fetches from the current branch's tracking
+    remote, or `origin`, whatever remote it is given;
+  - it fast-forwards the checked-out Debian branch by merging, so a
+    push landing between a check and the pull would move HEAD off the
+    commit built and uploaded, and `gbp tag` would tag that;
+  - a branch that is not a fast-forward is skipped with a warning and
+    exit status 2, without naming the remedy.
+- **A remote Debian branch ahead of the local one stops a run that
+  tags, before its first stage when it imports, merges, builds or
+  uploads, and again before tagging.** Work done on a branch behind
+  its remote has to be redone on top of it, and after an upload the
+  remedy, merging the remote's commits, would leave the tag off the
+  uploaded commit. The one exception is a rerun, the Debian tag on the
+  branch's tip already: the remote holding that commit and more means
+  someone pushed on top of the release, and the stage pushes what the
+  remote still lacks.
+- **The tag stage names tags the way gbp does**, to see whether the
+  Debian tag already tags HEAD (a rerun after a failed push) and
+  whether the upstream tag exists. `gbpconf::version_to_tag` ports
+  gbp's `version_to_tag` (0.9.43), DEP-14 sanitizing and the
+  `%(hversion)s` and `%(version%A%B)s` forms included, and its tests
+  are gbp's doctests. The formats come from `debian/gbp.conf` over
+  `~/.gbp.conf` over gbp's defaults, `[DEFAULT]` only; a format set
+  only in a `[tag]` or `[push]` section, or in `.git/gbp.conf`, is not
+  seen (#381). A tag of the version's name on a commit other than HEAD
+  stops the stage, with the remedy, rather than leave it to `gbp tag`.
+- **An NMU's release is tagged but not pushed**: its packaging remote
+  is the maintainer's repository, so the stage needs no remote and
+  prints the `git push` command instead. Whether it is one is judged
+  from the branch being released, guessed from its committed files
+  before the import and settled from the work tree after it, as
+  `nmu_delay` does. The remote is resolved before any stage either
+  way; only a run that looks like an NMU's goes on without one, so an
+  NMU that only the import makes one still needs a remote.
+- **After an upload, a failed tag stage is a warning, and the run
+  fails at the end.** It must not read as a failed upload, which
+  invites a second one, nor stop an NMU's follow-up or a bulk
+  rebuild's next targets; but a run that left a release untagged or
+  unpushed must not exit 0 either, so `build_pipeline` returns the
+  failure and `update` and `rebuild` end with an error listing it.
 - **Neither the source build nor the tag stage loads `debian/rules`
   on a clean tree.** `debuild -d` skips the build-dependency check but
   not the pre-clean, and `debian/rules clean` fails on a host without

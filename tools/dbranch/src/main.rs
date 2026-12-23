@@ -327,7 +327,8 @@ Stages to run, repeatable or comma-separated:
           pipeline via glab (see --nowait)
   upload  dput the built package (needs --ppa or
           --upload-target)
-  tag     clean the tree + gbp tag the release
+  tag     clean the tree, fetch the release branches,
+          gbp tag the release, then git push it
   all     merge + source + build + lint + push
           (upload and tag are opt-in)
 Defaults to merge (the others are opt-in for now)."
@@ -487,7 +488,8 @@ Stages to run, repeatable or comma-separated:
   notify  an NMU's follow-up on its own: the DELAYED
           mail to its bugs and a note on its merge
           request, for an upload made earlier
-  tag     clean the tree + gbp tag the release
+  tag     clean the tree, fetch the release branches,
+          gbp tag the release, then git push it
   all     import + copyright + source + build + lint + push
 Defaults to import."
         )]
@@ -513,6 +515,11 @@ Defaults to import."
         /// Build stage: force-refresh the pbuilder chroot first.
         #[arg(long, conflicts_with = "no_refresh_chroot", help_heading = "Stages")]
         refresh_chroot: bool,
+
+        /// Git remote to push to and tag for (default: the branch's
+        /// own, else the only one; asks when several could).
+        #[arg(long, value_name = "NAME", help_heading = "Stages")]
+        remote: Option<String>,
 
         /// Remote holding upstream's git, to merge releases from
         /// (default: one named upstream, if present).
@@ -866,6 +873,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             repo,
             stage,
             build_suite,
+            remote,
             upstream_remote,
             upstream_version,
             nowait,
@@ -899,6 +907,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 branch,
                 stages,
                 build_suite,
+                remote,
                 upstream_remote,
                 upstream_version,
                 nowait,

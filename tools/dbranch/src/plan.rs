@@ -373,6 +373,31 @@ pub fn gbp_tag_argv() -> Vec<String> {
     argv(&["gbp", "tag"])
 }
 
+/// `git push <remote> <refspec>...` — push several refs in one go.
+pub fn git_push_argv(remote: &str, refspecs: &[String]) -> Vec<String> {
+    let mut v = argv(&["git", "push", remote]);
+    v.extend(refspecs.iter().cloned());
+    v
+}
+
+/// `git branch --track <branch> <remote>/<branch>` — a local branch
+/// for one that exists only on `remote`, as after a plain `git clone`.
+pub fn git_branch_track_argv(branch: &str, remote: &str) -> Vec<String> {
+    argv(&[
+        "git",
+        "branch",
+        "--track",
+        branch,
+        &format!("{remote}/{branch}"),
+    ])
+}
+
+/// `git fetch <remote> <branch>:<branch>` — fast-forward a branch that
+/// isn't checked out to `remote`'s; git refuses anything else.
+pub fn git_fetch_fast_forward_argv(remote: &str, branch: &str) -> Vec<String> {
+    argv(&["git", "fetch", remote, &format!("{branch}:{branch}")])
+}
+
 /// [`gbp_dch_release_argv`] plus `-N <version>` and a `debian/` path:
 /// the new-upstream entry for a release merged from upstream's git,
 /// where the version comes from the tag rather than a tarball name.
@@ -1752,6 +1777,21 @@ mod tests {
         assert_eq!(dh_clean_argv(), ["dh", "clean"]);
         assert_eq!(rm_source_leftover_argv(), ["rm", "-f", "debian/files"]);
         assert_eq!(gbp_tag_argv(), ["gbp", "tag"]);
+        assert_eq!(
+            git_push_argv(
+                "origin",
+                &["tag".into(), "debian/1.0-1".into(), "main".into()]
+            ),
+            ["git", "push", "origin", "tag", "debian/1.0-1", "main"]
+        );
+        assert_eq!(
+            git_branch_track_argv("upstream", "origin"),
+            ["git", "branch", "--track", "upstream", "origin/upstream"]
+        );
+        assert_eq!(
+            git_fetch_fast_forward_argv("origin", "pristine-tar"),
+            ["git", "fetch", "origin", "pristine-tar:pristine-tar"]
+        );
         assert_eq!(
             gbp_import_orig_argv(),
             [

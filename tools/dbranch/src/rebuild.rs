@@ -237,6 +237,9 @@ pub struct UpdateOptions {
     /// `pbuilder-dist` distribution to build against (default
     /// `testing`; `unstable` when testing is too broken).
     pub build_suite: String,
+    /// Packaging remote to push to (default: the branch's own, else
+    /// the only one; asks when several could).
+    pub remote: Option<String>,
     /// Remote holding upstream's git when packaging from its tags;
     /// `None` looks for one named `upstream` (see [`upstream::detect`]).
     pub upstream_remote: Option<String>,
@@ -415,6 +418,7 @@ pub fn run(ui: &Ui, repo: &Path, opts: &Options) -> Result<(), Box<dyn std::erro
         }
     }
 
+    let mut tag_failed = Vec::new();
     for target in &targets {
         // Only the merge stage can't target the current branch (a
         // branch can't be merged into itself); building the branch
@@ -436,7 +440,10 @@ pub fn run(ui: &Ui, repo: &Path, opts: &Options) -> Result<(), Box<dyn std::erro
             git::ensure_glab_auth(repo, &host)?;
         }
         let location = classify_target(repo, &all, target, &remote);
-        rebuild_one(
+        // A failed tag stage after the upload goes on to the next
+        // target, and fails the run at the end; a target that fails
+        // outright still names the earlier ones.
+        let done = rebuild_one(
             ui,
             repo,
             &source,
@@ -452,9 +459,19 @@ pub fn run(ui: &Ui, repo: &Path, opts: &Options) -> Result<(), Box<dyn std::erro
             &opts.urgency,
             opts.assume_yes,
             opts.with_binaries,
-        )?;
+        );
+        match done {
+            Ok(Some(e)) => tag_failed.push((target.clone(), e)),
+            Ok(None) => {}
+            Err(e) => {
+                if let Err(earlier) = tag_failures(&tag_failed) {
+                    eprintln!("error: {earlier}");
+                }
+                return Err(e);
+            }
+        }
     }
-    Ok(())
+    tag_failures(&tag_failed)
 }
 
 /// Where a target branch lives, which decides how dbranch gets onto it.
@@ -755,11 +772,24 @@ pub fn update(
         Some(b) => b.clone(),
         None => git::current_branch(repo)?,
     };
-    // Only the push stage needs the packaging remote; a fresh `clone`
-    // has just upstream's, and its import/source stages must still run.
+    // Only the push and tag stages need the packaging remote; a fresh
+    // `clone` has just upstream's, and its import/source stages must
+    // still run.
     let upstream_remote = upstream_git.as_ref().map(|u| u.remote.as_str());
-    let remote = match opts.stages.push {
-        true => resolve_remote(ui, repo, &branch, None, upstream_remote)?,
+    // An NMU's tag stage only tags (see tag_stage), so needs none. The
+    // entry the import is about to write can change that, so this is
+    // a first guess from the branch, settled after the import; the
+    // remote is resolved up front either way, and only an NMU's run
+    // goes on without one.
+    let nmu_tag = opts.stages.tag && is_nmu_on(repo, &branch);
+    let mut remote = match opts.stages.push || opts.stages.tag {
+        true => match resolve_remote(ui, repo, &branch, opts.remote.as_deref(), upstream_remote) {
+            Ok(remote) => remote,
+            // Not needed unless the import makes it a maintainer's
+            // release after all, checked below.
+            Err(_) if nmu_tag && !opts.stages.push => String::new(),
+            Err(e) => return Err(e),
+        },
         false => String::new(),
     };
     if need_glab
@@ -769,6 +799,10 @@ pub fn update(
         git::ensure_glab_auth(repo, &host)?;
     }
 
+    // An NMU's tag stage pushes nothing, so has nothing to check.
+    if !nmu_tag {
+        check_before_tagged_run(ui, repo, &remote, &branch, opts.stages, opts.stages.import)?;
+    }
     if opts.stages.import {
         import_stage(
             ui,
@@ -784,6 +818,15 @@ pub fn update(
     // Once the entry being uploaded is written (by the import, or
     // already there), and before the stages that build on it.
     let (nmu, delay) = nmu_delay(ui, repo, &upload, opts)?;
+    let push_release = !is_nmu(repo);
+    if opts.stages.tag && push_release && remote.is_empty() {
+        remote = resolve_remote(ui, repo, &branch, opts.remote.as_deref(), upstream_remote)?;
+    }
+    // The first guess skipped the check, and the import made it a
+    // maintainer's release: check before anything is built.
+    if nmu_tag && push_release {
+        check_before_tagged_run(ui, repo, &remote, &branch, opts.stages, false)?;
+    }
 
     // Before the copyright check, so a hand-edited debian/ is
     // normalized before anything reads it.
@@ -827,7 +870,7 @@ pub fn update(
             opts.build_suite
         );
     }
-    build_pipeline(
+    let tag_failed = build_pipeline(
         ui,
         repo,
         &branch,
@@ -850,6 +893,9 @@ pub fn update(
         // PPA); `-y` answers the source-package and Debusine-workspace
         // prompts, which otherwise warn or fail on a non-tty as usual.
         opts.assume_yes,
+        // An NMU's remote is the maintainer's repository: its release
+        // is tagged here, and the push left to the person running it.
+        push_release,
     )?;
     // Only once the archive has the upload (a dry run narrates it):
     // mentors or Debusine leave nothing for the bug to be pending on.
@@ -873,7 +919,7 @@ pub fn update(
     if opts.stages.push {
         suggest_upstreaming(repo, &branch, upstream_git.as_ref());
     }
-    Ok(())
+    tag_failures(&tag_failed.map(|e| vec![(branch, e)]).unwrap_or_default())
 }
 
 /// [`suggest_upstreaming`]'s note, when the branch has packaging
@@ -1134,7 +1180,7 @@ fn rebuild_one(
     urgency: &str,
     assume_yes: bool,
     with_binaries: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let codename = target_codename(target);
     let target_type = classify_target_type(target, &codename)?;
     let kind = match target_type {
@@ -1146,6 +1192,7 @@ fn rebuild_one(
 
     // The version the merge stage produced, reused by build/lint/upload.
     let mut rebuilt_version: Option<String> = None;
+    check_before_tagged_run(ui, repo, remote, target, stages, stages.merge)?;
 
     if stages.merge {
         merge_stage(
@@ -1232,6 +1279,7 @@ fn rebuild_one(
         orig_required(Some(target_type), uploads_to_archive(&upload)),
         chroot_refresh,
         assume_yes,
+        true,
     )
 }
 
@@ -2051,7 +2099,8 @@ fn build_pipeline(
     include_orig: bool,
     chroot_refresh: ChrootRefresh,
     assume_yes: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+    push_release: bool,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
     // The package/version are needed by build, lint, and upload (the
     // source stage names no files itself); compute them once,
     // preferring the version the head stage just produced.
@@ -2176,19 +2225,91 @@ fn build_pipeline(
         )?;
     }
     if stages.tag {
-        tag_stage(ui, repo)?;
+        let tagged = tag_stage(ui, repo, remote, push_release);
+        // Once the upload is in, a failed tag or push must not stop the
+        // run as a plain error would, before an NMU's follow-up: the
+        // caller reports it once the rest is done.
+        match tagged {
+            Err(e) if stages.upload => {
+                eprintln!(
+                    "warning: uploaded, but the tag stage failed: {e}\n\
+                     fix that, then rerun only it (--stage tag)"
+                );
+                return Ok(Some(e.to_string()));
+            }
+            tagged => tagged?,
+        }
+    }
+    Ok(None)
+}
+
+/// The error a run ends with when the tag stage failed after the upload
+/// (`failed`, as target and error), once everything else has run.
+fn tag_failures(failed: &[(String, String)]) -> Result<(), Box<dyn std::error::Error>> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = failed.iter().map(|(t, e)| format!("  {t}: {e}")).collect();
+    Err(format!(
+        "uploaded, but the tag stage failed for:\n{}\nfix that, then rerun only \
+         it (--stage tag)",
+        list.join("\n")
+    )
+    .into())
+}
+
+/// Before a run that tags also imports, merges, builds or uploads: stop
+/// at once if `remote`'s `branch` has commits the local one lacks,
+/// rather than after work done on a branch that is behind (see
+/// [`check_remote_not_ahead`]).
+fn check_before_tagged_run(
+    ui: &Ui,
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    stages: Stages,
+    head_stage: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let works = head_stage || stages.source || stages.build || stages.upload;
+    if stages.tag && works && !remote.is_empty() {
+        check_remote_not_ahead(ui, repo, remote, branch)?;
     }
     Ok(())
 }
 
 /// The tag stage: clean the work tree (`gbp tag` refuses a dirty one,
-/// and `debuild -S` leaves a generated `debian/files`) and tag the
-/// release with `gbp tag`.
+/// and `debuild -S` leaves a generated `debian/files`), bring in the
+/// release branches `remote` has, tag the release with `gbp tag`, then
+/// push it to `remote` in one `git push` — or, when `push` is false (an
+/// NMU, whose remote is the maintainer's), only tag it and print that
+/// command.
 ///
 /// When `debian/files` is all there is, it is removed directly: `dh
 /// clean` loads `debian/rules`, which can need build-deps the host
 /// does not have, the same reason the source stage skips its clean.
-fn tag_stage(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Error>> {
+///
+/// The push sends what a tagged release consists of, as `gbp push`
+/// would (see [`release_refspecs`]). A Debian tag already on HEAD (a
+/// rerun after a failed push) is not made again.
+fn tag_stage(
+    ui: &Ui,
+    repo: &Path,
+    remote: &str,
+    push: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // gbp tag tags whatever the top entry says, released or not.
+    let text = std::fs::read_to_string(repo.join("debian/changelog"))?;
+    if let Some(top) = changelog::stanza_headers(&text).first()
+        && top.distribution == "UNRELEASED"
+    {
+        return Err(format!(
+            "the top changelog entry, {} {}, is UNRELEASED, and only a \
+             release is tagged; release it (dch -r ''), commit, then rerun \
+             the tag stage",
+            top.package, top.version
+        )
+        .into());
+    }
     if git::pristine(repo) {
         ui.step("Remove what the source build left (gbp tag needs a clean tree)");
         ui.run_required(&plan::rm_source_leftover_argv(), repo)?;
@@ -2199,8 +2320,254 @@ fn tag_stage(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Error>> {
             return Err(e);
         }
     }
-    ui.step("Tag the release");
-    ui.run_required(&plan::gbp_tag_argv(), repo)
+    let (_, version) = top_package_version(repo)?;
+    let cfg = gbpconf::read_repo(repo).or(gbpconf::read_home());
+    let branch = git::current_branch(repo)?;
+    if push {
+        sync_release_branches(ui, repo, remote, &branch, &cfg, &version)?;
+    }
+
+    let tag = gbpconf::version_to_tag(cfg.debian_tag_format(), &version);
+    let tagged = git::rev_parse(repo, &format!("{tag}^{{commit}}"));
+    let head = git::rev_parse(repo, "HEAD");
+    if tagged.is_some() && tagged == head {
+        ui.step(&format!("{tag} already tags HEAD; not tagging again"));
+    } else if let Some(other) = tagged.filter(|_| !ui.dry_run) {
+        return Err(format!(
+            "{tag} already exists, on {other} rather than HEAD; if it was never \
+             pushed, delete it (git tag -d {tag}), otherwise release a new \
+             version, then rerun the tag stage"
+        )
+        .into());
+    } else {
+        ui.step("Tag the release");
+        ui.run_required(&plan::gbp_tag_argv(), repo)?;
+    }
+
+    if !push {
+        let remote = if remote.is_empty() {
+            "<remote>"
+        } else {
+            remote
+        };
+        let (refspecs, _) = release_refspecs(ui, repo, remote, &branch, &cfg, &version);
+        // The placeholder stays bare; the refspecs are quoted as the
+        // narration quotes them.
+        eprintln!(
+            "note: an NMU's release is not pushed to the maintainer's \
+             repository; to push it there: git push {remote} {}",
+            crate::ui::command_line(&refspecs)
+        );
+        return Ok(());
+    }
+    let (refspecs, missing) = release_refspecs(ui, repo, remote, &branch, &cfg, &version);
+    if !missing.is_empty() {
+        eprintln!(
+            "warning: not here or on {remote}, so not pushed: {}; recreate \
+             them, then rerun the tag stage",
+            missing.join(", ")
+        );
+    }
+    ui.step(&format!(
+        "Push the release to {remote}: what of its tags, Debian branch, \
+         upstream branch and pristine-tar {remote} lacks"
+    ));
+    ui.run_required(&plan::git_push_argv(remote, &refspecs), repo)
+}
+
+/// What the tag stage pushes to `remote`, as `git push` refspecs, and
+/// the upstream refs it would push but this repository lacks.
+///
+/// The same refs `gbp push` sends: the Debian tag; `branch`; for a
+/// non-native version the upstream tag and the upstream branch up to
+/// that tag; and `pristine-tar` when gbp.conf turns it on. Each branch
+/// is pushed only when `remote`'s is missing or behind, since a push
+/// of one `remote` has past this release (someone pushed on top of it,
+/// or a backport's upstream branch) is refused as a rewind. The tags
+/// always go: git leaves one `remote` already has alone, and refuses
+/// one of that name on another commit.
+///
+/// In a dry run, a branch [`sync_release_branches`] would have tracked
+/// from `remote` counts as there.
+fn release_refspecs(
+    ui: &Ui,
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    cfg: &gbpconf::GbpConfig,
+    version: &str,
+) -> (Vec<String>, Vec<String>) {
+    // `ours` (a rev) ahead of `remote`'s `name`, or `remote` lacking it.
+    let behind = |name: &str, ours: &str| {
+        let theirs = format!("{remote}/{name}");
+        !git::remote_branch_exists(repo, remote, name)
+            || (git::is_ancestor(repo, &theirs, ours)
+                && git::rev_parse(repo, &theirs) != git::rev_parse(repo, ours))
+    };
+    let local = |name: &str| {
+        let ours = format!("refs/heads/{name}");
+        match git::rev_parse(repo, &ours) {
+            Some(_) => Some(ours),
+            None if ui.dry_run && git::remote_branch_exists(repo, remote, name) => {
+                Some(format!("{remote}/{name}"))
+            }
+            None => None,
+        }
+    };
+    let debian_tag = gbpconf::version_to_tag(cfg.debian_tag_format(), version);
+    let mut refspecs = vec!["tag".to_string(), debian_tag];
+    let mut missing = Vec::new();
+    if behind(branch, &format!("refs/heads/{branch}")) {
+        refspecs.push(branch.to_string());
+    }
+    if version.contains('-') {
+        let tag =
+            gbpconf::version_to_tag(cfg.upstream_tag_format(), plan::upstream_version(version));
+        let tag_commit = format!("{tag}^{{commit}}");
+        let has_tag = git::rev_parse(repo, &tag_commit).is_some();
+        match has_tag {
+            true => refspecs.extend(["tag".to_string(), tag.clone()]),
+            false => missing.push(format!("upstream tag {tag}")),
+        }
+        let upstream = cfg.upstream_branch_name();
+        if upstream != branch {
+            match local(upstream) {
+                None => missing.push(format!("upstream branch {upstream}")),
+                Some(_) if has_tag && behind(upstream, &tag_commit) => {
+                    refspecs.push(format!("{tag_commit}:refs/heads/{upstream}"))
+                }
+                Some(_) => {}
+            }
+        }
+        if cfg.pristine_tar == Some(true)
+            && let Some(ours) = local("pristine-tar")
+            && behind("pristine-tar", &ours)
+        {
+            refspecs.push("pristine-tar".to_string());
+        }
+    }
+    (refspecs, missing)
+}
+
+/// Whether the Debian tag for `branch`'s top changelog entry is on
+/// `branch`'s tip already: a tag stage that ran before, whose push did
+/// not finish.
+fn debian_tag_on(repo: &Path, branch: &str) -> bool {
+    let Some(text) = git::show_file(repo, branch, "debian/changelog") else {
+        return false;
+    };
+    let Some(header) = changelog::stanza_headers(&text).into_iter().next() else {
+        return false;
+    };
+    // The branch's own gbp.conf: it may not be the one checked out.
+    let cfg = git::show_file(repo, branch, "debian/gbp.conf")
+        .map(|text| gbpconf::parse(&text))
+        .unwrap_or_default()
+        .or(gbpconf::read_home());
+    let tag = gbpconf::version_to_tag(cfg.debian_tag_format(), &header.version);
+    let tagged = git::rev_parse(repo, &format!("{tag}^{{commit}}"));
+    tagged.is_some() && tagged == git::rev_parse(repo, &format!("refs/heads/{branch}"))
+}
+
+/// Whether the top changelog entry in the work tree is a
+/// non-maintainer upload.
+fn is_nmu(repo: &Path) -> bool {
+    let read = |f: &str| std::fs::read_to_string(repo.join(f)).unwrap_or_default();
+    crate::nmu::detect(&read("debian/changelog"), &read("debian/control")).is_some()
+}
+
+/// [`is_nmu`] for `branch`'s committed files, before it is checked out.
+fn is_nmu_on(repo: &Path, branch: &str) -> bool {
+    let read = |f: &str| git::show_file(repo, branch, f).unwrap_or_default();
+    crate::nmu::detect(&read("debian/changelog"), &read("debian/control")).is_some()
+}
+
+/// Bring the release's branches in line with `remote` before tagging,
+/// without touching the checked-out Debian branch: fetch, stop if
+/// `remote`'s Debian branch has commits HEAD lacks (see
+/// [`check_remote_not_ahead`]), then for the upstream branch, and
+/// `pristine-tar` when gbp.conf turns it on, track one that exists only
+/// on `remote` and fast-forward one that is behind. A branch that has
+/// diverged from `remote`'s stops the stage, for the person running it
+/// to reconcile.
+///
+/// Done with git rather than `gbp pull --track-missing`: that fetches
+/// missing branches from the current branch's tracking remote or
+/// `origin`, not the remote it is given, and merges into the
+/// checked-out branch, which could move HEAD off the commit built.
+fn sync_release_branches(
+    ui: &Ui,
+    repo: &Path,
+    remote: &str,
+    current: &str,
+    cfg: &gbpconf::GbpConfig,
+    version: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    check_remote_not_ahead(ui, repo, remote, current)?;
+    let mut branches = Vec::new();
+    if version.contains('-') {
+        branches.push(cfg.upstream_branch_name().to_string());
+        if cfg.pristine_tar == Some(true) {
+            branches.push("pristine-tar".to_string());
+        }
+    }
+    for branch in branches.iter().filter(|b| *b != current) {
+        if !git::remote_branch_exists(repo, remote, branch) {
+            continue;
+        }
+        let theirs = format!("{remote}/{branch}");
+        let ours = format!("refs/heads/{branch}");
+        if git::rev_parse(repo, &ours).is_none() {
+            ui.step(&format!("Track {branch}, which only {remote} has"));
+            ui.run_required(&plan::git_branch_track_argv(branch, remote), repo)?;
+        } else if git::is_ancestor(repo, &theirs, &ours) {
+            // Up to date, or ahead: the push sends the rest.
+        } else if git::is_ancestor(repo, &ours, &theirs) {
+            ui.step(&format!("Fast-forward {branch} to {remote}'s"));
+            ui.run_required(&plan::git_fetch_fast_forward_argv(remote, branch), repo)?;
+        } else {
+            return Err(format!(
+                "{branch} and {theirs} have diverged; reconcile them first, then \
+                 rerun the tag stage"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Fetch `remote` and fail when its copy of `branch` has commits
+/// `branch` lacks: the release would be tagged on a commit other than
+/// `remote`'s. Run before any stage that does work, and again right
+/// before tagging.
+///
+/// The one exception is a rerun, the release's Debian tag already on
+/// `branch`'s tip: `remote`'s branch holding that commit and more means
+/// someone pushed on top of the release, and the tag stage then pushes
+/// only what `remote` lacks.
+fn check_remote_not_ahead(
+    ui: &Ui,
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    ui.step(&format!("Fetch {remote}, to check {branch} has all it has"));
+    ui.run_required(&plan::git_fetch_tags_argv(remote), repo)?;
+    let theirs = format!("{remote}/{branch}");
+    let ours = format!("refs/heads/{branch}");
+    if git::rev_parse(repo, &ours).is_none()
+        || !git::remote_branch_exists(repo, remote, branch)
+        || git::is_ancestor(repo, &theirs, &ours)
+        || (git::is_ancestor(repo, &ours, &theirs) && debian_tag_on(repo, branch))
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{theirs} has commits {branch} lacks, so the release would be tagged \
+         on a commit other than {remote}'s; merge or rebase onto {theirs} \
+         first, then rerun"
+    )
+    .into())
 }
 
 /// Make sure the Debusine personal repository, and the `publish-to-`
@@ -4479,6 +4846,7 @@ mod tests {
             branch: None,
             stages: parse_update_stages(&[]).unwrap(), // import
             build_suite: "testing".to_string(),
+            remote: None,
             upstream_remote: None,
             upstream_version: None,
             nowait: false,
@@ -5321,6 +5689,7 @@ mod tests {
                 ..Stages::default()
             },
             build_suite: "testing".to_string(),
+            remote: None,
             upstream_remote: None,
             upstream_version: None,
             nowait: false,
@@ -5349,6 +5718,7 @@ mod tests {
                 ..Stages::default()
             },
             build_suite: "testing".to_string(),
+            remote: None,
             upstream_remote: None,
             upstream_version: None,
             nowait: false,
@@ -5750,10 +6120,43 @@ E: damo: an-error\n";
     #[test]
     fn tag_stage_dry_run_narrates() {
         let dir = setup();
-        tag_stage(&ui_dry(), dir.path()).unwrap();
+        tag_stage(&ui_dry(), dir.path(), "origin", true).unwrap();
         // Something besides debian/files: dh clean, as before.
         std::fs::write(dir.path().join("stray"), "").unwrap();
-        tag_stage(&ui_dry(), dir.path()).unwrap();
+        tag_stage(&ui_dry(), dir.path(), "origin", false).unwrap();
+    }
+
+    #[test]
+    fn a_debian_tag_is_named_by_the_gbp_conf_on_that_branch() {
+        // A PPA branch tags ubuntu/..., the branch checked out debian/....
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git(p, &["init", "-q", "-b", "main"]);
+        git(p, &["config", "user.name", "T"]);
+        git(p, &["config", "user.email", "t@x"]);
+        git(p, &["config", "commit.gpgsign", "false"]);
+        std::fs::create_dir_all(p.join("debian")).unwrap();
+        std::fs::write(
+            p.join("debian/changelog"),
+            "damo (1.0-1) unstable; urgency=medium\n\n  * x\n\n \
+             -- T <t@x>  Fri, 13 Nov 2026 21:19:42 +0000\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-qm", "init"]);
+        git(p, &["switch", "-q", "-c", "jammy"]);
+        std::fs::write(
+            p.join("debian/gbp.conf"),
+            "[DEFAULT]\ndebian-tag = ubuntu/%(version)s\n",
+        )
+        .unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-qm", "ppa"]);
+        git(p, &["tag", "ubuntu/1.0-1"]);
+        git(p, &["switch", "-q", "main"]);
+        assert!(debian_tag_on(p, "jammy"));
+        assert!(!debian_tag_on(p, "main"));
+        assert!(!debian_tag_on(p, "missing"));
     }
 
     #[test]
@@ -5994,6 +6397,7 @@ E: damo: an-error\n";
                 ..Stages::default()
             },
             build_suite: "testing".to_string(),
+            remote: None,
             upstream_remote: None,
             upstream_version: None,
             nowait: true,
@@ -6108,6 +6512,7 @@ E: damo: an-error\n";
                 ..Stages::default()
             },
             build_suite: "testing".to_string(),
+            remote: None,
             upstream_remote: None,
             upstream_version: Some("1.2".to_string()),
             nowait: false,

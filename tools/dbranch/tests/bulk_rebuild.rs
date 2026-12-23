@@ -159,6 +159,7 @@ fn a_bulk_rebuild_can_include_end_of_life_releases() {
     assert!(out.contains("git push -u origin focal"), "{out}");
     assert!(out.contains("rm -f debian/files"), "{out}");
     assert!(out.contains("gbp tag"), "{out}");
+    assert!(out.contains("git push origin tag debian/"), "{out}");
 }
 
 #[test]
@@ -259,4 +260,20 @@ fn update_dry_run_walks_every_stage() {
     assert!(out.contains("gbp import-orig"), "{out}");
     assert!(out.contains("debuild -S"), "{out}");
     assert!(out.contains("gbp tag"), "{out}");
+    assert!(out.contains("git push origin tag debian/"), "{out}");
+}
+
+#[test]
+fn update_tag_alone_pushes_the_release_to_the_packaging_remote() {
+    // The tag stage needs the packaging remote even without the push
+    // stage: it ends with a git push, so the tags, upstream and
+    // pristine-tar don't stay local.
+    let repo = repo();
+    let p = &repo.path().join("damo");
+    let bin = stubs(&[]);
+    let (ok, out) = dbranch(p, bin.path(), &["update", "--dry-run", "--stage", "tag"]);
+    assert!(ok, "{out}");
+    let tag = out.find("gbp tag").expect(&out);
+    let push = out.find("git push origin tag debian/").expect(&out);
+    assert!(tag < push, "{out}");
 }

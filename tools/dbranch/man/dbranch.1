@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH dbranch 1 2026-12-04 "sandogasa 0.29.1" "Sandogasa Manual"
+.TH dbranch 1 2026-12-23 "sandogasa 0.29.1" "Sandogasa Manual"
 .SH NAME
 dbranch \- Propagate a Debian package across its Ubuntu PPA and Debian branches
 .SH SYNOPSIS
@@ -264,7 +264,8 @@ Stages to run, repeatable or comma\-separated:
           pipeline via glab (see \-\-nowait)
   upload  dput the built package (needs \-\-ppa or
           \-\-upload\-target)
-  tag     clean the tree + gbp tag the release
+  tag     clean the tree, fetch the release branches,
+          gbp tag the release, then git push it
   all     merge + source + build + lint + push
           (upload and tag are opt\-in)
 Defaults to merge (the others are opt\-in for now).
@@ -336,7 +337,7 @@ Run, but narrate each step + command first (follow along)
 \fB\-q\fR, \fB\-\-quiet\fR
 Suppress tool output, showing it only when a step fails
 .SS dbranch update
-\fBdbranch update\fR [\fB\-C\fR|\fB\-\-repo\fR] [\fB\-\-stage\fR] [\fB\-\-build\-suite\fR] [\fB\-\-no\-refresh\-chroot\fR] [\fB\-\-nowait\fR] [\fB\-\-refresh\-chroot\fR] [\fB\-\-upstream\-remote\fR] [\fB\-\-upstream\-version\fR] [\fB\-\-urgency\fR] [\fB\-\-debusine\fR] [\fB\-\-debusine\-project\fR] [\fB\-\-delayed\fR] [\fB\-\-upload\-target\fR] [\fB\-\-with\-binaries\fR] [\fB\-\-dry\-run\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-explain\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIBRANCH\fR]
+\fBdbranch update\fR [\fB\-C\fR|\fB\-\-repo\fR] [\fB\-\-stage\fR] [\fB\-\-build\-suite\fR] [\fB\-\-no\-refresh\-chroot\fR] [\fB\-\-nowait\fR] [\fB\-\-refresh\-chroot\fR] [\fB\-\-remote\fR] [\fB\-\-upstream\-remote\fR] [\fB\-\-upstream\-version\fR] [\fB\-\-urgency\fR] [\fB\-\-debusine\fR] [\fB\-\-debusine\-project\fR] [\fB\-\-delayed\fR] [\fB\-\-upload\-target\fR] [\fB\-\-with\-binaries\fR] [\fB\-\-dry\-run\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-explain\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIBRANCH\fR]
 .PP
 Update the Debian branch to a new upstream release
 .TP
@@ -372,7 +373,8 @@ Stages to run, repeatable or comma\-separated:
   notify  an NMU\*(Aqs follow\-up on its own: the DELAYED
           mail to its bugs and a note on its merge
           request, for an upload made earlier
-  tag     clean the tree + gbp tag the release
+  tag     clean the tree, fetch the release branches,
+          gbp tag the release, then git push it
   all     import + copyright + source + build + lint + push
 Defaults to import.
 .TP
@@ -387,6 +389,9 @@ In the push stage, push but don\*(Aqt wait for / watch CI
 .TP
 \fB\-\-refresh\-chroot\fR
 Build stage: force\-refresh the pbuilder chroot first
+.TP
+\fB\-\-remote\fR \fI<NAME>\fR
+Git remote to push to and tag for (default: the branch\*(Aqs own, else the only one; asks when several could)
 .TP
 \fB\-\-upstream\-remote\fR \fI<NAME>\fR
 Remote holding upstream\*(Aqs git, to merge releases from (default: one named upstream, if present)

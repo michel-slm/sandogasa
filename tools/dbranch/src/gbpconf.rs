@@ -18,6 +18,8 @@ use std::path::Path;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GbpConfig {
     pub debian_branch: Option<String>,
+    /// The format naming the Debian release tags (`debian/%(version)s`).
+    pub debian_tag: Option<String>,
     pub upstream_branch: Option<String>,
     /// The format naming upstream's release tags (`v%(version)s`).
     pub upstream_tag: Option<String>,
@@ -30,11 +32,108 @@ impl GbpConfig {
     pub fn or(self, fallback: GbpConfig) -> GbpConfig {
         GbpConfig {
             debian_branch: self.debian_branch.or(fallback.debian_branch),
+            debian_tag: self.debian_tag.or(fallback.debian_tag),
             upstream_branch: self.upstream_branch.or(fallback.upstream_branch),
             upstream_tag: self.upstream_tag.or(fallback.upstream_tag),
             pristine_tar: self.pristine_tar.or(fallback.pristine_tar),
         }
     }
+
+    /// `debian-tag`, or gbp's default.
+    pub fn debian_tag_format(&self) -> &str {
+        self.debian_tag.as_deref().unwrap_or(DEFAULT_DEBIAN_TAG)
+    }
+
+    /// `upstream-tag`, or gbp's default.
+    pub fn upstream_tag_format(&self) -> &str {
+        self.upstream_tag.as_deref().unwrap_or(DEFAULT_UPSTREAM_TAG)
+    }
+
+    /// `upstream-branch`, or gbp's default.
+    pub fn upstream_branch_name(&self) -> &str {
+        self.upstream_branch
+            .as_deref()
+            .unwrap_or(DEFAULT_UPSTREAM_BRANCH)
+    }
+}
+
+/// gbp's defaults for the keys above (`gbp/config.py`, 0.9.43).
+pub const DEFAULT_DEBIAN_TAG: &str = "debian/%(version)s";
+pub const DEFAULT_UPSTREAM_TAG: &str = "upstream/%(version)s";
+pub const DEFAULT_UPSTREAM_BRANCH: &str = "upstream";
+
+/// The tag gbp names for `version` with tag format `format`, as gbp's
+/// `DebianGitRepository.version_to_tag` does (0.9.43): `%(version)s`
+/// with the version made a valid tag name the DEP-14 way (`~` as `_`,
+/// `:` as `%`, a `.` before another `.`, the end or `lock` followed by
+/// `#`), `%(hversion)s` the same with `.` as `-`, and
+/// `%(version%A%B)s` with `A` replaced by `B` first (`\%` for a `%`).
+///
+/// Like gbp, a multi-character `B` keeps only its last character: gbp's
+/// pattern repeats the group that captures it.
+pub fn version_to_tag(format: &str, version: &str) -> String {
+    let mut format = format.to_string();
+    let mut version = version.to_string();
+    if let Some((start, end, from, to)) = find_version_mangle(&format) {
+        format.replace_range(start..end, "%(version)s");
+        version = version.replace(from, &to);
+    }
+    let clean = sanitize_version(&version);
+    format
+        .replace("%(version)s", &clean)
+        .replace("%(hversion)s", &clean.replace('.', "-"))
+        .replace("%%", "%")
+}
+
+/// gbp's `version_mangle_re`, `%(version%M%R)s`: the byte range of the
+/// first match, `M`, and the replacement (the last unit of `R`).
+fn find_version_mangle(format: &str) -> Option<(usize, usize, char, String)> {
+    const OPEN: &str = "%(version%";
+    let mut from = 0;
+    while let Some(off) = format[from..].find(OPEN) {
+        let start = from + off;
+        if let Some((end, m, r)) = parse_version_mangle(&format[start + OPEN.len()..]) {
+            return Some((start, start + OPEN.len() + end, m, r));
+        }
+        from = start + 1;
+    }
+    None
+}
+
+/// The rest of a `%(version%` match: `M%R)s`, with `R` one or more of a
+/// character other than `%` or an escaped `\%`.
+fn parse_version_mangle(rest: &str) -> Option<(usize, char, String)> {
+    let mut chars = rest.char_indices().peekable();
+    let (_, m) = chars.next().filter(|(_, c)| *c != '%')?;
+    chars.next().filter(|(_, c)| *c == '%')?;
+    let mut last: Option<String> = None;
+    loop {
+        let (i, c) = chars.next()?;
+        if c == ')' && last.is_some() && rest[i + 1..].starts_with('s') {
+            return Some((i + 2, m, last?));
+        }
+        match c {
+            '\\' if rest[i + 1..].starts_with('%') => {
+                chars.next();
+                last = Some("%".to_string());
+            }
+            '%' => return None,
+            c => last = Some(c.to_string()),
+        }
+    }
+}
+
+/// gbp's `_sanitize_version`: a version made a valid git tag name.
+fn sanitize_version(version: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in version.char_indices() {
+        out.push(c);
+        let rest = &version[i + 1..];
+        if c == '.' && (rest.is_empty() || rest.starts_with('.') || rest == "lock") {
+            out.push('#');
+        }
+    }
+    out.replace('~', "_").replace(':', "%")
 }
 
 /// Parse a gbp config (Python ConfigParser style). Only keys in the
@@ -62,6 +161,7 @@ pub fn parse(text: &str) -> GbpConfig {
         let val = val.trim().trim_matches(['"', '\'']).to_string();
         match key.trim() {
             "debian-branch" => cfg.debian_branch = Some(val),
+            "debian-tag" => cfg.debian_tag = Some(val),
             "upstream-branch" => cfg.upstream_branch = Some(val),
             "upstream-tag" => cfg.upstream_tag = Some(val),
             "pristine-tar" => cfg.pristine_tar = Some(is_truthy(&val)),
@@ -195,6 +295,63 @@ pub fn read_repo(repo: &Path) -> GbpConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_to_tag_matches_gbps_doctests() {
+        // gbp/deb/git.py and gbp/pkg/pkgpolicy.py, 0.9.43.
+        assert_eq!(
+            version_to_tag("debian/%(version)s", "0:0~0"),
+            "debian/0%0_0"
+        );
+        assert_eq!(
+            version_to_tag("libfoo-%(hversion)s", "1.8.1"),
+            "libfoo-1-8-1"
+        );
+        assert_eq!(version_to_tag("v%(version%.%_)s", "1.2.3"), "v1_2_3");
+        assert_eq!(version_to_tag(r"%(version%-%\%)s", "0-1.2.3"), "0%1.2.3");
+        assert_eq!(sanitize_version("0.0.0"), "0.0.0");
+        assert_eq!(sanitize_version("0.0~0"), "0.0_0");
+        assert_eq!(sanitize_version("0:0.0"), "0%0.0");
+        assert_eq!(sanitize_version("0%0~0"), "0%0_0");
+        assert_eq!(sanitize_version("0....0"), "0.#.#.#.0");
+        assert_eq!(sanitize_version("0.lock"), "0.#lock");
+    }
+
+    #[test]
+    fn version_to_tag_handles_the_formats_in_use() {
+        assert_eq!(
+            version_to_tag("debian/%(version)s", "1.25-1.1"),
+            "debian/1.25-1.1"
+        );
+        assert_eq!(version_to_tag("%(version)s", "0.4.0"), "0.4.0");
+        assert_eq!(version_to_tag("v%(version)s", "1.0~rc1"), "v1.0_rc1");
+        assert_eq!(
+            version_to_tag("ubuntu/%(version)s", "1.0-1~ppa1"),
+            "ubuntu/1.0-1_ppa1"
+        );
+        assert_eq!(version_to_tag("100%% %(version)s", "1"), "100% 1");
+        // Only the last character of a longer replacement, as in gbp.
+        assert_eq!(version_to_tag("v%(version%.%xy)s", "1.2"), "v1y2");
+        // Not a mangle: left for the plain substitution.
+        assert_eq!(version_to_tag("%(version%.%)s", "1.2"), "%(version%.%)s");
+    }
+
+    #[test]
+    fn the_tag_and_branch_keys_fall_back_to_gbps_defaults() {
+        let cfg = GbpConfig::default();
+        assert_eq!(cfg.debian_tag_format(), "debian/%(version)s");
+        assert_eq!(cfg.upstream_tag_format(), "upstream/%(version)s");
+        assert_eq!(cfg.upstream_branch_name(), "upstream");
+        let cfg =
+            parse("[DEFAULT]\ndebian-tag = ubuntu/%(version)s\nupstream-tag = v%(version)s\n");
+        assert_eq!(cfg.debian_tag_format(), "ubuntu/%(version)s");
+        assert_eq!(cfg.upstream_tag_format(), "v%(version)s");
+        let home = parse("[DEFAULT]\ndebian-tag = home/%(version)s\n");
+        assert_eq!(
+            GbpConfig::default().or(home).debian_tag_format(),
+            "home/%(version)s"
+        );
+    }
 
     #[test]
     fn parse_reads_default_section_keys() {

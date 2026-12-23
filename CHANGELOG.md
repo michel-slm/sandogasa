@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### dbranch's tag stage pushes the release to the packaging remote
+
+After `dbranch update --stage tag` or `rebuild --stage tag`, the new
+Debian tag stayed local, and so did the upstream tag, the `upstream`
+branch and `pristine-tar` unless the package was built from upstream's
+git: the push stage sends only the branch it built. A maintainer who
+never pushed them by hand left them missing for the next person to
+work on the package. The tag stage now ends with a `git push` of what
+`gbp push` would send: the Debian tag and branch, the upstream tag and
+branch up to it, and `pristine-tar`, each branch only when the remote
+lacks it or has an older commit of it.
+
+`gbp push` itself is not used: it stops the whole push when the
+upstream branch or tag is missing locally, as a plain `git clone`
+leaves them, and git refuses its push of a branch up to the release's
+tag once the remote's branch is past it, as for a backport's upstream
+branch. So before tagging, the stage fetches the remote, tracks the
+upstream and `pristine-tar` branches only the remote has, and
+fast-forwards them when behind; one that has diverged stops the stage,
+and one that exists nowhere is left out of the push with a warning.
+
+A remote Debian branch with commits the local one lacks stops the
+stage, and a run that also imports, merges, builds or uploads before
+its first stage; merge or rebase onto them first. Rerunning `--stage
+tag` after a failed push no longer fails on the tag it already made,
+and then a remote branch pushed on top of the release is left as it
+is. A tag of that name on another commit stops the stage with the
+remedy, and so does an `UNRELEASED` top entry, which `gbp tag` would
+tag as if it were released. An NMU is tagged, but its push is printed
+rather than run, since its remote is the maintainer's repository, and
+it needs no packaging remote. After an upload, a failed tag or push is
+a warning, so an NMU's follow-up and a bulk rebuild's next targets
+still run, and the run then exits with an error listing it.
+
+Other than for an NMU, `update --stage tag` now needs the packaging
+remote, as `--stage push` does: it stops before any stage when there
+is none, and asks which when several could be it. `update` gains
+`--remote <name>`, as `rebuild` has, to name it (Resolves #379).
+
 ### cbspkg build no longer asks about an `%autochangelog` behind Release after a merge
 
 `cbspkg build` on Hyperscale's `mstflint`, whose top commit on
