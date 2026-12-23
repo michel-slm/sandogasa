@@ -62,19 +62,23 @@ fn maintained() -> tempfile::TempDir {
     fixture("T <t@x>")
 }
 
-/// Stub `gbp` (`gbp tag` makes the tag), `dput` and `rmadison`, plus
+/// Stub `gbp` (`gbp tag` makes `debian/1.0-1`, or the name in
+/// `state/tag-name`), `dput` and `rmadison`, plus
 /// git, rm and the tools `update` checks for before it starts.
 fn stubs(state: &Path) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let calls = state.join("calls");
     let calls = calls.display();
+    let state = state.display();
     let tools = [
         (
             "gbp",
             format!(
                 "[ \"$1\" = --version ] && exit 0\n\
                  echo \"gbp $*\" >> {calls}\n\
-                 [ \"$1\" = tag ] && git tag debian/1.0-1\n\
+                 name=debian/1.0-1\n\
+                 [ -e {state}/tag-name ] && name=$(cat {state}/tag-name)\n\
+                 [ \"$1\" = tag ] && git tag \"$name\"\n\
                  exit 0"
             ),
         ),
@@ -688,5 +692,65 @@ fn an_unreleased_entry_is_not_tagged() {
         assert!(out.contains("dch -r ''"), "{out}");
         assert!(calls.is_empty(), "{calls}");
     }
+    assert!(remote_tags(&dir).is_empty());
+}
+
+#[test]
+fn a_previous_releases_tag_does_not_let_a_remote_ahead_through_before_the_work() {
+    // Before an upload (or an import), the tip still carries the last
+    // release's tag: that is no rerun of the tag stage.
+    let dir = maintained();
+    add_upstream(&dir);
+    git(&dir.path().join("pkg"), &["tag", "debian/1.0-1"]);
+    push_on_top(&dir);
+    let (ok, out, calls) = update(
+        &dir,
+        &["--stage", "upload,tag", "--upload-target", "ftp-master"],
+    );
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("origin/debian/unstable has commits debian/unstable lacks"),
+        "{out}"
+    );
+    assert!(!calls.contains("dput"), "{calls}");
+}
+
+#[test]
+fn packaged_from_upstreams_git_a_missing_upstream_branch_is_no_warning() {
+    let dir = maintained();
+    let p = &dir.path().join("pkg");
+    std::fs::write(
+        p.join("debian/gbp.conf"),
+        "[DEFAULT]\ndebian-branch = debian/unstable\nupstream-tag = v%(version)s\n",
+    )
+    .unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "gbp.conf"]);
+    git(p, &["push", "-q"]);
+    git(p, &["tag", "v1.0"]);
+    git(
+        p,
+        &[
+            "remote",
+            "add",
+            "upstream",
+            dir.path().join("remote.git").to_str().unwrap(),
+        ],
+    );
+    let (ok, out, _) = update(&dir, &["--stage", "tag", "--remote", "origin"]);
+    assert!(ok, "{out}");
+    assert!(!out.contains("warning"), "{out}");
+    assert!(remote_ref(&dir, "v1.0").is_some());
+}
+
+#[test]
+fn a_tag_gbp_names_otherwise_stops_the_stage_naming_both() {
+    let dir = maintained();
+    add_upstream(&dir);
+    std::fs::write(dir.path().join("tag-name"), "ubuntu/1.0-1").unwrap();
+    let (ok, out, _) = update(&dir, &["--stage", "tag"]);
+    assert!(!ok, "{out}");
+    assert!(out.contains("gbp tag did not make debian/1.0-1"), "{out}");
+    assert!(out.contains("(#381)"), "{out}");
     assert!(remote_tags(&dir).is_empty());
 }

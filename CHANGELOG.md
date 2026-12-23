@@ -30,7 +30,8 @@ tag` after a failed push no longer fails on the tag it already made,
 and then a remote branch pushed on top of the release is left as it
 is. A tag of that name on another commit stops the stage with the
 remedy, and so does an `UNRELEASED` top entry, which `gbp tag` would
-tag as if it were released. An NMU is tagged, but its push is printed
+tag as if it were released, and a `gbp tag` that made a tag of another
+name than `dbranch` expects. An NMU is tagged, but its push is printed
 rather than run, since its remote is the maintainer's repository, and
 it needs no packaging remote. After an upload, a failed tag or push is
 a warning, so an NMU's follow-up and a bulk rebuild's next targets

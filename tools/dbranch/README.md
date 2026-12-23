@@ -844,7 +844,11 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   - A branch the remote has past the release, such as the upstream
     branch of a backport, is left as the remote has it. An upstream
     branch or tag that exists neither locally nor on the remote is
-    left out, with a warning.
+    left out, with a warning; packaged from upstream's git, a missing
+    upstream branch is left out without one.
+  - A `gbp tag` that makes a tag of another name than the one `dbranch`
+    derives from gbp.conf's `[DEFAULT]` `debian-tag` stops the stage
+    before the push.
   - An NMU is tagged, but its push is printed rather than run, since
     the remote is the maintainer's repository; it needs no packaging
     remote.

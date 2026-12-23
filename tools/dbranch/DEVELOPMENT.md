@@ -151,6 +151,10 @@ timestamp in the same session.
   leaves a tag the remote has alone and refuses one of that name on
   another commit. The upstream branch goes up to the upstream tag
   (`<tag>^{commit}:refs/heads/<branch>`), as gbp pushes it.
+  In a repository packaged from upstream's git there may be no
+  upstream branch at all, only upstream's tags, so a missing one is
+  left out without a warning there; elsewhere it is a warning, since
+  the next import needs it.
 - **The tag stage brings the release's branches in first, with git
   rather than `gbp pull --track-missing`.** After
   `git fetch --tags <remote>`, it stops if `<remote>`'s Debian branch
@@ -172,10 +176,12 @@ timestamp in the same session.
   uploads, and again before tagging.** Work done on a branch behind
   its remote has to be redone on top of it, and after an upload the
   remedy, merging the remote's commits, would leave the tag off the
-  uploaded commit. The one exception is a rerun, the Debian tag on the
-  branch's tip already: the remote holding that commit and more means
-  someone pushed on top of the release, and the stage pushes what the
-  remote still lacks.
+  uploaded commit. The one exception is the tag stage's own check on a
+  rerun, the Debian tag on the branch's tip already: the remote holding
+  that commit and more means someone pushed on top of the release, and
+  the stage pushes what the remote still lacks. The check before a
+  run's first stage allows no exception, since before an import or a
+  merge the tip still carries the previous release's tag.
 - **The tag stage names tags the way gbp does**, to see whether the
   Debian tag already tags HEAD (a rerun after a failed push) and
   whether the upstream tag exists. `gbpconf::version_to_tag` ports
@@ -186,6 +192,8 @@ timestamp in the same session.
   only in a `[tag]` or `[push]` section, or in `.git/gbp.conf`, is not
   seen (#381). A tag of the version's name on a commit other than HEAD
   stops the stage, with the remedy, rather than leave it to `gbp tag`.
+  So does a `gbp tag` that made another name, which a format set
+  outside what is read gives, rather than push a tag that isn't there.
 - **An NMU's release is tagged but not pushed**: its packaging remote
   is the maintainer's repository, so the stage needs no remote and
   prints the `git push` command instead. Whether it is one is judged

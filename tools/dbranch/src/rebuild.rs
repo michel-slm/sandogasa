@@ -2272,7 +2272,7 @@ fn check_before_tagged_run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let works = head_stage || stages.source || stages.build || stages.upload;
     if stages.tag && works && !remote.is_empty() {
-        check_remote_not_ahead(ui, repo, remote, branch)?;
+        check_remote_not_ahead(ui, repo, remote, branch, false)?;
     }
     Ok(())
 }
@@ -2342,6 +2342,17 @@ fn tag_stage(
     } else {
         ui.step("Tag the release");
         ui.run_required(&plan::gbp_tag_argv(), repo)?;
+        let made = git::rev_parse(repo, &format!("{tag}^{{commit}}"));
+        if !ui.dry_run && made != git::rev_parse(repo, "HEAD") {
+            return Err(format!(
+                "gbp tag did not make {tag}, the tag dbranch derives from \
+                 debian-tag in the [DEFAULT] section of debian/gbp.conf or \
+                 ~/.gbp.conf; a debian-tag set elsewhere (a [tag] section, \
+                 .git/gbp.conf) is not read yet (#381). Push the tag gbp made \
+                 by hand: git push {remote} tag <tag>"
+            )
+            .into());
+        }
     }
 
     if !push {
@@ -2430,8 +2441,12 @@ fn release_refspecs(
             false => missing.push(format!("upstream tag {tag}")),
         }
         let upstream = cfg.upstream_branch_name();
+        // Packaged from upstream's git, there may be no upstream branch
+        // at all; gbp push would stop on that, so it is only left out.
+        let from_upstream_git = matches!(upstream::detect(repo, None), Ok(Some(_)));
         if upstream != branch {
             match local(upstream) {
+                None if from_upstream_git => {}
                 None => missing.push(format!("upstream branch {upstream}")),
                 Some(_) if has_tag && behind(upstream, &tag_commit) => {
                     refspecs.push(format!("{tag_commit}:refs/heads/{upstream}"))
@@ -2503,7 +2518,7 @@ fn sync_release_branches(
     cfg: &gbpconf::GbpConfig,
     version: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    check_remote_not_ahead(ui, repo, remote, current)?;
+    check_remote_not_ahead(ui, repo, remote, current, true)?;
     let mut branches = Vec::new();
     if version.contains('-') {
         branches.push(cfg.upstream_branch_name().to_string());
@@ -2541,15 +2556,18 @@ fn sync_release_branches(
 /// `remote`'s. Run before any stage that does work, and again right
 /// before tagging.
 ///
-/// The one exception is a rerun, the release's Debian tag already on
-/// `branch`'s tip: `remote`'s branch holding that commit and more means
-/// someone pushed on top of the release, and the tag stage then pushes
-/// only what `remote` lacks.
+/// The one exception, with `rerun_ok`, is the tag stage's rerun, the
+/// release's Debian tag already on `branch`'s tip: `remote`'s branch
+/// holding that commit and more means someone pushed on top of the
+/// release, and the tag stage then pushes only what `remote` lacks.
+/// The check before a run's first stage is strict: before an import or
+/// a merge, the tip still carries the previous release's tag.
 fn check_remote_not_ahead(
     ui: &Ui,
     repo: &Path,
     remote: &str,
     branch: &str,
+    rerun_ok: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     ui.step(&format!("Fetch {remote}, to check {branch} has all it has"));
     ui.run_required(&plan::git_fetch_tags_argv(remote), repo)?;
@@ -2558,7 +2576,7 @@ fn check_remote_not_ahead(
     if git::rev_parse(repo, &ours).is_none()
         || !git::remote_branch_exists(repo, remote, branch)
         || git::is_ancestor(repo, &theirs, &ours)
-        || (git::is_ancestor(repo, &ours, &theirs) && debian_tag_on(repo, branch))
+        || (rerun_ok && git::is_ancestor(repo, &ours, &theirs) && debian_tag_on(repo, branch))
     {
         return Ok(());
     }
