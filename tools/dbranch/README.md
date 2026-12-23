@@ -407,6 +407,14 @@ naming `dbranch fixup`; declined, the import goes on with a warning.
 The tag stage then pushes the restored branches with the new release,
 and prints the `git push <remote> tag <tag>` the restored tag needs.
 
+When gbp.conf links each import to upstream's git tag
+(`upstream-vcs-tag`, in `[import-orig]` or `[DEFAULT]`), the import
+stage first fetches the tags of every remote but the packaging one
+(`git fetch --tags <remote>`), since `gbp import-orig` looks for the
+new version's tag locally. With no such remote it fetches the
+packaging remote's tags, which may carry upstream's, and notes the
+`git remote add` to run if the import still can't find the tag.
+
 That changelog entry is generated *from* the commits since the last
 one, which puts its place in a session at the end rather than the
 beginning: adopt the packaging, fix it up — maintainer,

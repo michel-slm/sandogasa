@@ -447,15 +447,26 @@ pub fn remotes(repo: &Path) -> Vec<String> {
 /// if set, else `branch.<b>.remote` (its upstream). `None` when neither
 /// is set or the branch tracks a local one (`.`).
 pub fn branch_remote(repo: &Path, branch: &str) -> Option<String> {
-    ["pushRemote", "remote"].iter().find_map(|key| {
-        let out = Command::new("git")
-            .args(["config", "--get", &format!("branch.{branch}.{key}")])
-            .current_dir(repo)
-            .output()
-            .ok()?;
-        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (out.status.success() && !v.is_empty() && v != ".").then_some(v)
-    })
+    ["pushRemote", "remote"]
+        .iter()
+        .find_map(|key| branch_config_remote(repo, branch, key))
+}
+
+/// The remote a branch tracks (`branch.<b>.remote`), leaving out a
+/// `pushRemote` such as a fork. `None` when unset or local (`.`).
+pub fn branch_tracked_remote(repo: &Path, branch: &str) -> Option<String> {
+    branch_config_remote(repo, branch, "remote")
+}
+
+/// `branch.<b>.<key>`, when set to a remote (not `.`).
+fn branch_config_remote(repo: &Path, branch: &str, key: &str) -> Option<String> {
+    let out = Command::new("git")
+        .args(["config", "--get", &format!("branch.{branch}.{key}")])
+        .current_dir(repo)
+        .output()
+        .ok()?;
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !v.is_empty() && v != ".").then_some(v)
 }
 
 /// Verify glab has a token for `host` (glab stores one per host), with

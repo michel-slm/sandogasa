@@ -1010,11 +1010,79 @@ fn import_stage(
     if let Some(up) = upstream_git {
         return upstream::merge_release(ui, repo, up, upstream_version, urgency);
     }
+    // Before the restore too, whose import of the last tarball is
+    // linked to upstream's tag the same way.
+    fetch_upstream_vcs_tags(ui, repo, branch, remote)?;
     restore_upstream(ui, repo, branch, remote, RestoreFor::Update { assume_yes })?;
     ui.step(&format!("Import the new upstream release onto {branch}"));
     import_orig(ui, repo)?;
     ui.step("Generate the new-version changelog entry");
     ui.run_required(&plan::gbp_dch_release_argv(urgency), repo)
+}
+
+/// When gbp.conf sets `upstream-vcs-tag`, `gbp import-orig` links the
+/// import to upstream's git tag for the new version, which it looks
+/// for locally and fails on, after the download, when it is missing.
+/// So fetch the tags of every remote but the packaging one first: the
+/// tag's name depends on the version uscan finds, which only the
+/// import learns. The packaging remote is `packaging` when a stage
+/// resolved it, else the one `branch` tracks. With no other remote,
+/// fetch the packaging remote's tags, with a note naming the remote to
+/// add if the import then can't find the tag.
+fn fetch_upstream_vcs_tags(
+    ui: &Ui,
+    repo: &Path,
+    branch: &str,
+    packaging: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = gbpconf::read_repo(repo).or(gbpconf::read_home());
+    let Some(format) = cfg.upstream_vcs_tag_format() else {
+        return Ok(());
+    };
+    // The tracked remote, not a pushRemote such as a fork.
+    let tracked = git::branch_tracked_remote(repo, branch);
+    let packaging = packaging.or(tracked.as_deref());
+    let upstreams: Vec<String> = git::remotes(repo)
+        .into_iter()
+        .filter(|r| Some(r.as_str()) != packaging)
+        .collect();
+    if upstreams.is_empty() {
+        // The packaging remote may carry upstream's tags (some salsa
+        // repositories do), or the tag may be here already: fetch it,
+        // and leave a missing tag for gbp to report.
+        let besides = packaging
+            .map(|p| format!(" besides {p}"))
+            .unwrap_or_default();
+        eprintln!(
+            "note: gbp.conf links each import to upstream's git tag \
+             (upstream-vcs-tag = {format}), and there is no remote{besides} holding \
+             upstream's repository; if the import can't find the tag, add it \
+             (git remote add upstream <url>) and rerun"
+        );
+        if let Some(packaging) = packaging {
+            ui.step(&format!(
+                "Fetch {packaging}'s tags, which may hold the one upstream-vcs-tag links the \
+                 import to"
+            ));
+            ui.run_required(&plan::git_fetch_tags_argv(packaging), repo)?;
+        }
+        return Ok(());
+    }
+    // A remote that can't be fetched (a fork offline, a tag clashing
+    // with one here) need not be upstream's: warn, and let gbp say
+    // whether the tag it needs is missing.
+    for remote in &upstreams {
+        ui.step(&format!(
+            "Fetch {remote}'s tags, which gbp.conf's upstream-vcs-tag links the import to"
+        ));
+        if !ui.run(&plan::git_fetch_tags_argv(remote), repo)? {
+            eprintln!(
+                "warning: could not fetch {remote}'s tags; the import needs upstream's \
+                 tag for the new version ({format})"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Run `gbp import-orig --uscan --pristine-tar`, self-healing the
@@ -1686,6 +1754,10 @@ fn restore_upstream(
                  (git branch {upstream} <commit>), then rerun fixup"
             )
             .into());
+        }
+        // update's import stage fetched upstream's tags already.
+        if purpose == RestoreFor::Fixup {
+            fetch_upstream_vcs_tags(ui, repo, branch, remote.as_deref())?;
         }
         ui.step(&format!(
             "No merge on {branch} names {tag}: import the tarball onto {upstream}, \

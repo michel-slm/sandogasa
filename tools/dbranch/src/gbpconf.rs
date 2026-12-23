@@ -26,6 +26,11 @@ pub struct GbpConfig {
     pub pristine_tar: Option<bool>,
     /// Whether gbp signs the tags it makes (`sign-tags`).
     pub sign_tags: Option<bool>,
+    /// The format naming the upstream git tag `gbp import-orig` links
+    /// each import to (`upstream-vcs-tag`), from `[import-orig]` or
+    /// `[DEFAULT]`. Empty when set to nothing, which turns off a value
+    /// from a file read earlier; see [`GbpConfig::upstream_vcs_tag_format`].
+    pub upstream_vcs_tag: Option<String>,
 }
 
 impl GbpConfig {
@@ -39,6 +44,7 @@ impl GbpConfig {
             upstream_tag: self.upstream_tag.or(fallback.upstream_tag),
             pristine_tar: self.pristine_tar.or(fallback.pristine_tar),
             sign_tags: self.sign_tags.or(fallback.sign_tags),
+            upstream_vcs_tag: self.upstream_vcs_tag.or(fallback.upstream_vcs_tag),
         }
     }
 
@@ -50,6 +56,12 @@ impl GbpConfig {
     /// `upstream-tag`, or gbp's default.
     pub fn upstream_tag_format(&self) -> &str {
         self.upstream_tag.as_deref().unwrap_or(DEFAULT_UPSTREAM_TAG)
+    }
+
+    /// `upstream-vcs-tag`, unless unset or set to nothing, as gbp reads
+    /// it.
+    pub fn upstream_vcs_tag_format(&self) -> Option<&str> {
+        self.upstream_vcs_tag.as_deref().filter(|f| !f.is_empty())
     }
 
     /// `upstream-branch`, or gbp's default.
@@ -139,13 +151,17 @@ fn sanitize_version(version: &str) -> String {
     out.replace('~', "_").replace(':', "%")
 }
 
-/// Parse a gbp config (Python ConfigParser style). Only keys in the
-/// `[DEFAULT]` section (or before any section header) are read, which
-/// is where the branch settings live.
+/// Parse a gbp config (Python ConfigParser style). Keys are read from
+/// the `[DEFAULT]` section (or before any section header), which is
+/// where the branch settings live, except `upstream-vcs-tag`, which
+/// `gbp import-orig` also reads from its own section (`[import-orig]`,
+/// or the older `[git-import-orig]`), overriding `[DEFAULT]`.
 pub fn parse(text: &str) -> GbpConfig {
     let mut cfg = GbpConfig::default();
     // Keys before any `[section]` belong to DEFAULT.
     let mut in_default = true;
+    let mut in_import_orig = false;
+    let mut import_orig_vcs_tag = None;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -153,15 +169,22 @@ pub fn parse(text: &str) -> GbpConfig {
         }
         if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             in_default = section.eq_ignore_ascii_case("DEFAULT");
-            continue;
-        }
-        if !in_default {
+            in_import_orig = section == "import-orig" || section == "git-import-orig";
             continue;
         }
         let Some((key, val)) = line.split_once('=') else {
             continue;
         };
         let val = val.trim().trim_matches(['"', '\'']).to_string();
+        if in_import_orig {
+            if key.trim() == "upstream-vcs-tag" {
+                import_orig_vcs_tag = Some(val);
+            }
+            continue;
+        }
+        if !in_default {
+            continue;
+        }
         match key.trim() {
             "debian-branch" => cfg.debian_branch = Some(val),
             "debian-tag" => cfg.debian_tag = Some(val),
@@ -169,8 +192,12 @@ pub fn parse(text: &str) -> GbpConfig {
             "upstream-tag" => cfg.upstream_tag = Some(val),
             "pristine-tar" => cfg.pristine_tar = Some(is_truthy(&val)),
             "sign-tags" => cfg.sign_tags = Some(is_truthy(&val)),
+            "upstream-vcs-tag" => cfg.upstream_vcs_tag = Some(val),
             _ => {}
         }
+    }
+    if import_orig_vcs_tag.is_some() {
+        cfg.upstream_vcs_tag = import_orig_vcs_tag;
     }
     cfg
 }
@@ -299,6 +326,43 @@ pub fn read_repo(repo: &Path) -> GbpConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_vcs_tag_is_read_from_import_origs_section_over_default() {
+        // distribution-gpg-keys' debian/gbp.conf (2026-12-23).
+        let text = "[DEFAULT]\nsign-tags = True\npristine-tar = True\n\
+                    debian-branch = debian/latest\nupstream-branch = upstream\n\n\
+                    [import-orig]\nupstream-vcs-tag = distribution-gpg-keys-%(version)s-1\n\n\
+                    [dch]\ngit-log = --first-parent\n";
+        let cfg = parse(text);
+        assert_eq!(
+            cfg.upstream_vcs_tag.as_deref(),
+            Some("distribution-gpg-keys-%(version)s-1")
+        );
+        // Other sections' keys stay out of the DEFAULT settings.
+        assert_eq!(cfg.debian_branch.as_deref(), Some("debian/latest"));
+        let both = "[DEFAULT]\nupstream-vcs-tag = v%(version)s\n[git-import-orig]\n\
+                    upstream-vcs-tag = release-%(version)s\n";
+        assert_eq!(
+            parse(both).upstream_vcs_tag.as_deref(),
+            Some("release-%(version)s")
+        );
+        let default_only = "[DEFAULT]\nupstream-vcs-tag = v%(version)s\n[buildpackage]\n\
+                            upstream-vcs-tag = ignored\n";
+        assert_eq!(
+            parse(default_only).upstream_vcs_tag.as_deref(),
+            Some("v%(version)s")
+        );
+        assert_eq!(parse("[DEFAULT]\n").upstream_vcs_tag, None);
+        // Set to nothing in [import-orig]: off, even over another file.
+        let off = parse(
+            "[DEFAULT]\nupstream-vcs-tag = v%(version)s\n[import-orig]\nupstream-vcs-tag =\n",
+        );
+        assert_eq!(off.upstream_vcs_tag_format(), None);
+        let home = parse("[DEFAULT]\nupstream-vcs-tag = v%(version)s\n");
+        assert_eq!(home.upstream_vcs_tag_format(), Some("v%(version)s"));
+        assert_eq!(off.or(home).upstream_vcs_tag_format(), None);
+    }
 
     #[test]
     fn version_to_tag_matches_gbps_doctests() {

@@ -242,6 +242,22 @@ timestamp in the same session.
     stage pushes only the new release's tags, so the restored one is
     printed as a `git push` rather than added to that push, which
     stays what a release consists of.
+- **An import linked to upstream's git tags fetches them first**
+  (#390). With gbp.conf's `upstream-vcs-tag`, `gbp import-orig` fails
+  after the download when the new version's tag isn't local. The tag's
+  name depends on the version uscan finds, which only the import
+  learns, so the import stage fetches the tags of every remote but the
+  packaging one (the resolved remote, else the one the branch tracks,
+  never a `pushRemote` such as a fork) rather than reacting to gbp's
+  error. It does so before the restore of an incomplete import, whose
+  `--no-merge` import is linked the same way, and `fixup` does it before
+  that import too. A remote that can't be fetched only warns: it need
+  not be upstream's, and gbp reports a tag still missing. An empty
+  `upstream-vcs-tag =` turns a value from another file off, as in gbp
+  (`upstream_vcs_tag_format`). `gbpconf::parse` reads
+  `upstream-vcs-tag` from `[import-orig]` (or `[git-import-orig]`)
+  over `[DEFAULT]`, as gbp does; the rest of gbp's sections and files
+  are #381.
 - **The tag stage names tags the way gbp does**, to see whether the
   Debian tag already tags HEAD (a rerun after a failed push) and
   whether the upstream tag exists. `gbpconf::version_to_tag` ports

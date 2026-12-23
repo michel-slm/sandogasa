@@ -674,8 +674,9 @@ fn an_update_dry_run_narrates_the_restore_before_the_import() {
     assert!(calls.is_empty(), "{calls}");
 }
 
-#[test]
-fn an_update_on_a_complete_import_just_imports() {
+/// The fixture with its upstream 1.0 import complete: tag, upstream
+/// branch and `pristine-tar` entry, and no calls recorded yet.
+fn complete_import() -> tempfile::TempDir {
     let dir = fixture();
     merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
     let (ok, out, _) = fixup(&dir, &[]);
@@ -688,6 +689,118 @@ fn an_update_on_a_complete_import_just_imports() {
     git(p, &["commit", "-qm", "pristine-tar data"]);
     git(p, &["switch", "-q", "-f", "main"]);
     std::fs::remove_file(dir.path().join("calls")).unwrap();
+    dir
+}
+
+/// Link imports to upstream's git tags in `debian/gbp.conf`, the way
+/// distribution-gpg-keys does, committed.
+fn link_imports_to_upstream_tags(dir: &tempfile::TempDir) {
+    let p = &dir.path().join("pkg");
+    std::fs::write(
+        p.join("debian/gbp.conf"),
+        "[DEFAULT]\ndebian-branch = main\nupstream-branch = upstream\npristine-tar = True\n\n\
+         [import-orig]\nupstream-vcs-tag = damo-%(version)s\n",
+    )
+    .unwrap();
+    git(p, &["commit", "-qam", "link imports to upstream's tags"]);
+}
+
+/// Upstream's repository as the `github` remote, holding the tag of
+/// the release to import, `damo-1.1`.
+fn add_upstream_remote(dir: &tempfile::TempDir) {
+    let upstream = dir.path().join("upstream.git");
+    git(
+        dir.path(),
+        &["init", "-q", "-b", "main", upstream.to_str().unwrap()],
+    );
+    for (k, v) in [
+        ("user.name", "U"),
+        ("user.email", "u@x"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&upstream, &["config", k, v]);
+    }
+    git(
+        &upstream,
+        &["commit", "-q", "--allow-empty", "-m", "release 1.1"],
+    );
+    git(&upstream, &["tag", "damo-1.1"]);
+    let p = &dir.path().join("pkg");
+    git(p, &["remote", "add", "github", upstream.to_str().unwrap()]);
+}
+
+#[test]
+fn an_update_linked_to_upstream_tags_fetches_them_before_importing() {
+    let dir = complete_import();
+    link_imports_to_upstream_tags(&dir);
+    add_upstream_remote(&dir);
+    let p = &dir.path().join("pkg");
+    // A fork main pushes to, which is not the packaging remote either,
+    // and a remote that can't be fetched.
+    git(
+        p,
+        &[
+            "remote",
+            "add",
+            "fork",
+            dir.path().join("remote.git").to_str().unwrap(),
+        ],
+    );
+    git(p, &["config", "branch.main.pushRemote", "fork"]);
+    git(
+        p,
+        &[
+            "remote",
+            "add",
+            "stale",
+            dir.path().join("gone.git").to_str().unwrap(),
+        ],
+    );
+    let (ok, out, calls) = update(&dir, &["--explain"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("Fetch fork's tags"), "{out}");
+    assert!(
+        out.contains(
+            "warning: could not fetch stale's tags; the import needs upstream's tag for the \
+             new version (damo-%(version)s)"
+        ),
+        "{out}"
+    );
+    let fetch = out
+        .find("Fetch github's tags, which gbp.conf's upstream-vcs-tag links the import to")
+        .expect(&out);
+    let import = out.find("gbp import-orig --uscan").expect(&out);
+    assert!(fetch < import, "{out}");
+    assert!(git_out(p, &["rev-parse", "-q", "--verify", "refs/tags/damo-1.1"]).is_some());
+    // Only upstream's remote: origin is the packaging one.
+    assert!(!out.contains("Fetch origin's tags"), "{out}");
+    assert!(calls.starts_with("gbp import-orig --uscan"), "{calls}");
+}
+
+#[test]
+fn an_update_linked_to_upstream_tags_with_no_upstream_remote_fetches_the_packaging_ones() {
+    let dir = complete_import();
+    link_imports_to_upstream_tags(&dir);
+    let (ok, out, calls) = update(&dir, &["--explain"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains(
+            "note: gbp.conf links each import to upstream's git tag \
+             (upstream-vcs-tag = damo-%(version)s), and there is no remote besides origin \
+             holding upstream's repository; if the import can't find the tag, add it \
+             (git remote add upstream <url>) and rerun"
+        ),
+        "{out}"
+    );
+    let fetch = out.find("Fetch origin's tags, which may hold").expect(&out);
+    let import = out.find("gbp import-orig --uscan").expect(&out);
+    assert!(fetch < import, "{out}");
+    assert!(calls.starts_with("gbp import-orig --uscan"), "{calls}");
+}
+
+#[test]
+fn an_update_on_a_complete_import_just_imports() {
+    let dir = complete_import();
     let (ok, out, calls) = update(&dir, &[]);
     assert!(ok, "{out}");
     assert!(!out.contains("Restore"), "{out}");
@@ -715,4 +828,19 @@ fn an_update_that_imports_the_last_upstream_afresh_names_its_tag_push() {
     let (ok, out, _) = fixup(&dir, &[]);
     assert!(ok, "{out}");
     assert!(out.contains("dbranch update --stage tag"), "{out}");
+}
+
+#[test]
+fn fixup_fetches_upstream_tags_before_importing_the_last_tarball() {
+    let dir = fixture();
+    let p = &dir.path().join("pkg");
+    git(p, &["branch", "upstream", "main~2"]);
+    link_imports_to_upstream_tags(&dir);
+    add_upstream_remote(&dir);
+    let (ok, out, calls) = fixup(&dir, &["--explain"]);
+    assert!(ok, "{out}");
+    let fetch = out.find("Fetch github's tags").expect(&out);
+    let import = out.find("gbp import-orig --no-merge").expect(&out);
+    assert!(fetch < import, "{out}");
+    assert!(calls.contains("gbp import-orig --no-merge"), "{calls}");
 }

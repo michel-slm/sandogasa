@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### dbranch update fetches upstream's tags before an import gbp.conf links to them
+
+`dbranch update` on a package whose gbp.conf links each import to
+upstream's git tag failed after downloading the new tarball when that
+tag hadn't been fetched. On distribution-gpg-keys (2026-12-23), with
+`upstream-vcs-tag = distribution-gpg-keys-%(version)s-1` and upstream's
+repository as the `github` remote, `gbp import-orig` stopped with
+"Can't find upstream vcs tag/revision at 'distribution-gpg-keys-1.125-1'".
+Now, when gbp.conf sets `upstream-vcs-tag` (in `[import-orig]` or
+`[DEFAULT]`), the import stage first fetches the tags of every remote
+but the packaging one; without such a remote, it fetches the packaging
+remote's tags and notes the `git remote add` to run if the import still
+can't find the tag. A remote that can't be fetched only warns. `dbranch fixup` fetches them the same way before
+importing an unpushed upstream tarball (Resolves #390).
+
 ### dbranch offers to retry CI jobs that failed on the CI infrastructure
 
 When a salsa CI job failed for a reason outside the package, the CI
