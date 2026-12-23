@@ -373,6 +373,96 @@ pub fn gbp_tag_argv() -> Vec<String> {
     argv(&["gbp", "tag"])
 }
 
+/// The tag `gbp import-orig` makes for an upstream version, on
+/// `commit`: annotated with gbp's message, signed when `sign` (gbp's
+/// `sign-tags`), and dated `date` (git's raw format), the import's own
+/// time, so a recreated tag matches the one gbp would have made.
+pub fn git_tag_upstream_argv(
+    tag: &str,
+    commit: &str,
+    upstream_version: &str,
+    sign: bool,
+    date: &str,
+) -> Vec<String> {
+    argv(&[
+        "env",
+        &format!("GIT_COMMITTER_DATE={date}"),
+        "git",
+        "tag",
+        if sign { "-s" } else { "-a" },
+        "-m",
+        &format!("Upstream version {upstream_version}"),
+        tag,
+        commit,
+    ])
+}
+
+/// `git branch [-f] <branch> <commit>`: create a branch, or with
+/// `force` move one (a fast-forward, which the caller checks).
+pub fn git_branch_at_argv(branch: &str, commit: &str, force: bool) -> Vec<String> {
+    let mut v = argv(&["git", "branch"]);
+    if force {
+        v.push("-f".to_string());
+    }
+    v.extend([branch.to_string(), commit.to_string()]);
+    v
+}
+
+/// `pristine-tar commit <orig> <tag>`, its commit dated `date` (git's
+/// raw format) as the upstream import was.
+pub fn pristine_tar_commit_argv(orig: &str, tag: &str, date: &str) -> Vec<String> {
+    argv(&[
+        "env",
+        &format!("GIT_AUTHOR_DATE={date}"),
+        &format!("GIT_COMMITTER_DATE={date}"),
+        "pristine-tar",
+        "commit",
+        orig,
+        tag,
+    ])
+}
+
+/// `gbp import-orig --no-merge <orig>`: import an upstream tarball onto
+/// the upstream branch, with its tag and pristine-tar entry as gbp.conf
+/// says, leaving the Debian branch alone.
+pub fn gbp_import_orig_no_merge_argv(orig: &str) -> Vec<String> {
+    argv(&["gbp", "import-orig", "--no-merge", orig])
+}
+
+/// `tar -xf <archive> -C <dir>`.
+pub fn tar_extract_argv(archive: &str, dir: &str) -> Vec<String> {
+    argv(&["tar", "-xf", archive, "-C", dir])
+}
+
+/// `git add -A -f .` of the directory `work_tree` into the index file
+/// `index`, the way gbp commits an unpacked tarball (`commit_dir`).
+pub fn git_add_tree_argv(git_dir: &str, work_tree: &str, index: &str) -> Vec<String> {
+    argv(&[
+        "env",
+        &format!("GIT_INDEX_FILE={index}"),
+        "git",
+        "-C",
+        work_tree,
+        &format!("--git-dir={git_dir}"),
+        "--work-tree=.",
+        "add",
+        "-A",
+        "-f",
+        ".",
+    ])
+}
+
+/// `git write-tree` of the index file `index`.
+pub fn git_write_tree_argv(git_dir: &str, index: &str) -> Vec<String> {
+    argv(&[
+        "env",
+        &format!("GIT_INDEX_FILE={index}"),
+        "git",
+        &format!("--git-dir={git_dir}"),
+        "write-tree",
+    ])
+}
+
 /// `git push <remote> <refspec>...` — push several refs in one go.
 pub fn git_push_argv(remote: &str, refspecs: &[String]) -> Vec<String> {
     let mut v = argv(&["git", "push", remote]);

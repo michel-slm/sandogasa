@@ -182,6 +182,41 @@ timestamp in the same session.
   the stage pushes what the remote still lacks. The check before a
   run's first stage allows no exception, since before an import or a
   merge the tip still carries the previous release's tag.
+- **`fixup` restores a missing upstream import from the commit the
+  Debian branch merged, not by importing the tarball again**, so the
+  restored tag points at the commit already in the Debian branch's
+  history, and another clone's refs match (#380). `gbp import-orig
+  --no-merge` would make a new upstream commit with another hash, which
+  the Debian branch never merged; it is the fallback only when no merge
+  names the tag. Each recreated ref copies what gbp records:
+  - gbp's merge subject finds the commit (`Update upstream source from
+    tag '<tag>'`, `merge_upstream` in gbp 0.9.43's
+    `scripts/import_orig.py`, or git's own `Merge tag '<tag>' into
+    <branch>` for a merge done by hand or by gbp's `merge-mode =
+    merge`, which is plain `git merge`; git leaves out ` into
+    <branch>` for the branches `merge.suppressDest` names, by default
+    `master`), and its second parent is the upstream commit;
+  - the commit's tree is checked against the archive's tarball the way
+    gbp builds it (`commit_dir`: unpack, strip a single top directory,
+    `git add -A -f .` into a scratch `GIT_INDEX_FILE`), so files a
+    tarball's own `.gitignore` names still count;
+  - the tag gets gbp's `Upstream version %(version)s` message, gbp's
+    `sign-tags`, and the upstream commit's committer date, which gbp's
+    tag shares since both are made in the same second; the identity
+    stays git's own, as gbp's does;
+  - the `pristine-tar` commit gets the same date, and its delta is made
+    from the archive's tarball, the bytes the pool holds; checked on
+    archlinux-keyring 0~20260909, whose regenerated tarball has the
+    pool's sha256;
+  - the fallback needs an upstream branch: gbp import-orig refuses a
+    repository with commits and none (`no_upstream_branch_msg`, before
+    `--create-missing-branches` is read), so `fixup` stops and names
+    the remedy instead of running it;
+  - the remote is looked at only when something is missing here, so a
+    `fixup` run for another reason works offline; when it is needed and
+    can't be picked, `fixup` stops rather than make refs the remote may
+    already hold with other hashes, which the tag stage's push would
+    then be refused.
 - **The tag stage names tags the way gbp does**, to see whether the
   Debian tag already tags HEAD (a rerun after a failed push) and
   whether the upstream tag exists. `gbpconf::version_to_tag` ports

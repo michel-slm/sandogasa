@@ -627,6 +627,7 @@ pub fn fixup(
     ui: &Ui,
     repo: &Path,
     branches: Vec<String>,
+    remote: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Guard against being run in the wrong repo: a Debian package
     // working tree has a debian/ directory.
@@ -647,11 +648,10 @@ pub fn fixup(
         // The Debian packaging branch is not a rebuild target.
         // Classifying it by name reads `debian/latest` as a release
         // codename, falls through to Ppa, and writes the PPA preset
-        // into a branch that wants the plain template. It also needs
-        // no remote: what it is missing is a local file, where a
-        // rebuild branch's fixup resolves a remote to find its
-        // counterpart -- and this repository has two, which is enough
-        // to stop the command before it reaches the work.
+        // into a branch that wants the plain template. Its files need
+        // no remote, where a rebuild branch's fixup resolves one to
+        // find its counterpart; restore_upstream looks for one only
+        // when the upstream import is incomplete here.
         if debian_packaging_branch(repo).as_deref() == Some(target.as_str()) {
             ui.step(&format!("Fix up {target}"));
             if git::current_branch(repo)? != *target {
@@ -659,9 +659,10 @@ pub fn fixup(
             }
             ensure_salsa_ci(ui, repo, target, true)?;
             ensure_upstream_branch(ui, repo)?;
+            restore_upstream(ui, repo, target, remote)?;
             continue;
         }
-        let remote = resolve_remote(ui, repo, target, None, None)?;
+        let remote = resolve_remote(ui, repo, target, remote, None)?;
         match classify_target(repo, &all, target, &remote) {
             TargetLocation::New => {
                 return Err(format!("branch {target} does not exist").into());
@@ -1486,6 +1487,327 @@ fn ensure_upstream_branch(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// Restore what the top changelog version's upstream import left out
+/// of this repository: the upstream tag, the upstream branch at it, and
+/// the `pristine-tar` entry for the orig tarball, without touching the
+/// Debian branch. For a maintainer who imported a release but never
+/// pushed those, so `gbp buildpackage` and the next import can't find
+/// them.
+///
+/// The refs are recreated as close to what `gbp import-orig` made as
+/// git allows:
+/// - the remote's are brought in first (see
+///   [`bring_in_release_branches`]), so only what exists nowhere is
+///   made;
+/// - the upstream commit is the one the Debian branch already merged,
+///   found by gbp's merge message, and checked against the archive's
+///   orig tarball, unpacked and added the way gbp adds it;
+/// - the tag gets gbp's message and signing, and the tag and the
+///   `pristine-tar` commit the upstream commit's date;
+/// - the `pristine-tar` delta is made from the archive's tarball, so it
+///   regenerates the pool's bytes.
+///
+/// Only when no merge names the tag is the tarball imported afresh,
+/// with `gbp import-orig --no-merge`. A package packaged from
+/// upstream's git takes its tags from upstream and is left alone.
+fn restore_upstream(
+    ui: &Ui,
+    repo: &Path,
+    branch: &str,
+    remote: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (package, version) = top_package_version(repo)?;
+    if !version.contains('-') || upstream::detect(repo, None)?.is_some() {
+        return Ok(());
+    }
+    let cfg = gbpconf::read_repo(repo).or(gbpconf::read_home());
+    let upstream_version = plan::upstream_version(&version).to_string();
+    let tag = gbpconf::version_to_tag(cfg.upstream_tag_format(), &upstream_version);
+    let upstream = cfg.upstream_branch_name().to_string();
+    let pristine_tar = cfg.pristine_tar == Some(true);
+
+    let prefix = format!("{package}_{upstream_version}.orig.tar.");
+    let tag_commit = || git::rev_parse(repo, &format!("{tag}^{{commit}}"));
+    let has_pristine_tar = || {
+        !pristine_tar
+            || git::top_level_names(repo, "refs/heads/pristine-tar")
+                .iter()
+                .any(|n| n.starts_with(&prefix))
+    };
+    let branch_ok = |commit: &str| {
+        git::rev_parse(repo, &format!("refs/heads/{upstream}")).is_some()
+            && git::is_ancestor(repo, commit, &format!("refs/heads/{upstream}"))
+    };
+    let complete = || tag_commit().is_some_and(|c| branch_ok(&c)) && has_pristine_tar();
+    // Nothing missing here: no remote is needed, nor looked at.
+    if complete() {
+        return Ok(());
+    }
+
+    let explicit = remote;
+    let remote = match remote {
+        Some(r) => Some(r.to_string()),
+        None if git::remotes(repo).is_empty() => None,
+        None => Some(resolve_remote(ui, repo, branch, None, None).map_err(|e| {
+            format!(
+                "the import of upstream {upstream_version} is incomplete here, and \
+                 fixup restores only what the packaging remote lacks too, but {e}"
+            )
+        })?),
+    };
+    if let Some(remote) = &remote {
+        ui.step(&format!(
+            "Fetch {remote}, so only what it lacks too is restored"
+        ));
+        ui.run_required(&plan::git_fetch_tags_argv(remote), repo)?;
+        bring_in_release_branches(ui, repo, remote, branch, &cfg, &version)?;
+        if complete() {
+            return Ok(());
+        }
+    }
+    let tag_commit = tag_commit();
+    let has_pristine_tar = has_pristine_tar();
+    let commit = match &tag_commit {
+        Some(c) => Some(c.clone()),
+        None => git::merged_upstream_commit(repo, branch, &tag),
+    };
+    let mut missing = Vec::new();
+    if tag_commit.is_none() {
+        missing.push(format!("the tag {tag}"));
+    }
+    if !commit.as_deref().is_some_and(branch_ok) {
+        missing.push(format!("{upstream} at that tag"));
+    }
+    if !has_pristine_tar {
+        missing.push(format!("pristine-tar's entry for {upstream_version}"));
+    }
+    let r#where = match &remote {
+        Some(r) => format!("here and on {r}"),
+        None => "here, with no remote configured".to_string(),
+    };
+    ui.step(&format!(
+        "Restore what the import of upstream {upstream_version} left out, \
+         missing {where}: {}",
+        missing.join(", ")
+    ));
+
+    let needs_orig = commit.is_none() || tag_commit.is_none() || !has_pristine_tar;
+    let orig = match needs_orig {
+        true => Some(archive_orig_for_restore(
+            ui,
+            repo,
+            &package,
+            &upstream_version,
+        )?),
+        false => None,
+    };
+    if let Some(orig) = &orig {
+        refuse_component_tarballs(repo, &package, &upstream_version, orig)?;
+    }
+    let Some(commit) = commit else {
+        let orig = orig.expect("needed without a commit");
+        // gbp import-orig refuses a repository with commits but no
+        // upstream branch (`no_upstream_branch_msg`, gbp 0.9.43).
+        if !ui.dry_run && git::rev_parse(repo, &format!("refs/heads/{upstream}")).is_none() {
+            return Err(format!(
+                "no merge on {branch} names {tag}, and there is no {upstream} branch to \
+                 import {orig} onto; create it where upstream's history ends \
+                 (git branch {upstream} <commit>), then rerun fixup"
+            )
+            .into());
+        }
+        ui.step(&format!(
+            "No merge on {branch} names {tag}: import the tarball onto {upstream}, \
+             leaving {branch} alone"
+        ));
+        return ui.run_required(&plan::gbp_import_orig_no_merge_argv(&orig), repo);
+    };
+    let date = git::commit_date_raw(repo, &commit).ok_or("no commit date")?;
+
+    if tag_commit.is_none() {
+        let orig = orig.as_deref().expect("needed without a tag");
+        check_upstream_tree(ui, repo, &commit, orig)?;
+        ui.step(&format!(
+            "Tag {commit}, the upstream commit {branch} merged, as gbp import-orig did"
+        ));
+        ui.run_required(
+            &plan::git_tag_upstream_argv(
+                &tag,
+                &commit,
+                &upstream_version,
+                cfg.sign_tags == Some(true),
+                &date,
+            ),
+            repo,
+        )?;
+    }
+    let ours = format!("refs/heads/{upstream}");
+    match git::rev_parse(repo, &ours) {
+        None => {
+            ui.step(&format!("Create {upstream} at {tag}"));
+            ui.run_required(&plan::git_branch_at_argv(&upstream, &tag, false), repo)?;
+        }
+        Some(_) if git::is_ancestor(repo, &ours, &commit) && !branch_ok(&commit) => {
+            ui.step(&format!("Fast-forward {upstream} to {tag}"));
+            ui.run_required(&plan::git_branch_at_argv(&upstream, &tag, true), repo)?;
+        }
+        Some(_) if branch_ok(&commit) => {}
+        Some(_) => {
+            eprintln!("warning: {upstream} has diverged from {tag}, so it was left as it is")
+        }
+    }
+    if !has_pristine_tar {
+        let orig = orig.as_deref().expect("needed without the entry");
+        ui.step(&format!(
+            "Add the archive's tarball to pristine-tar, against {tag}"
+        ));
+        ui.run_required(&plan::pristine_tar_commit_argv(orig, &tag, &date), repo)?;
+    }
+    // The tag stage picks the remote the way this did, unless one was
+    // given or none was found.
+    let flag = match (explicit, &remote) {
+        (Some(r), _) => format!(" --remote {r}"),
+        (None, None) => " --remote <remote>".to_string(),
+        (None, Some(_)) => String::new(),
+    };
+    eprintln!(
+        "note: to publish them, and the Debian tag if it is missing too: \
+         dbranch update --stage tag{flag}"
+    );
+    Ok(())
+}
+
+/// The orig tarball to restore from: the archive's, downloaded and
+/// checked when the local one is missing or differs (see
+/// [`ensure_archive_orig`], which asks first), else the local one when
+/// the archive does not have this upstream version. Its path is
+/// relative to the repository (`../<name>`).
+fn archive_orig_for_restore(
+    ui: &Ui,
+    repo: &Path,
+    package: &str,
+    upstream_version: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let archives = archive_origs(ui, repo, OrigFor::Restore)?;
+    if archives.is_empty() && !ui.dry_run {
+        eprintln!(
+            "note: the archive has no orig tarball for {package} {upstream_version}, \
+             so the local one is used"
+        );
+    }
+    ensure_archive_orig(ui, repo, false, &archives, OrigFor::Restore)?;
+    match orig_tarball(repo, package, upstream_version) {
+        Some(path) => Ok(format!(
+            "../{}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )),
+        None if ui.dry_run => Ok(format!("../{package}_{upstream_version}.orig.tar.<ext>")),
+        None => Err(format!(
+            "no orig tarball for {package} {upstream_version} here or in the archive"
+        )
+        .into()),
+    }
+}
+
+/// Stop before restoring from `orig` when component tarballs
+/// (`<pkg>_<v>.orig-<component>.tar.*`) sit beside it: gbp unpacks each
+/// into its own subdirectory of the upstream commit and gives each a
+/// `pristine-tar` entry, which [`restore_upstream`] does not do yet.
+fn refuse_component_tarballs(
+    repo: &Path,
+    package: &str,
+    upstream_version: &str,
+    orig: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Ok(entries) = std::fs::read_dir(repo.join("..")) else {
+        return Ok(());
+    };
+    let main = orig.trim_start_matches("../");
+    let mut components: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| {
+            n != main
+                && !n.ends_with(".asc")
+                && n.starts_with(&format!("{package}_{upstream_version}.orig-"))
+                && crate::archiveorig::is_orig(n, package, upstream_version)
+        })
+        .collect();
+    if components.is_empty() {
+        return Ok(());
+    }
+    components.sort();
+    Err(format!(
+        "upstream {upstream_version} has component tarballs ({}), which fixup does not \
+         restore yet; nothing was changed",
+        components.join(", ")
+    )
+    .into())
+}
+
+/// Check that `commit`'s tree is `orig`'s contents, unpacked and added
+/// to a scratch index the way `gbp import-orig` adds them (the single
+/// top directory a tarball usually has stripped, every file added,
+/// ignored ones too), before tagging it as that upstream version.
+fn check_upstream_tree(
+    ui: &Ui,
+    repo: &Path,
+    commit: &str,
+    orig: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    ui.step(&format!(
+        "Check that {commit} is {orig}, unpacked and added as gbp did"
+    ));
+    let scratch = tempfile::tempdir()?;
+    let unpacked = scratch.path().join("unpacked");
+    std::fs::create_dir(&unpacked)?;
+    let index = scratch.path().join("index");
+    let git_dir = std::path::PathBuf::from(
+        git::rev_parse(repo, "--absolute-git-dir").ok_or("no git directory")?,
+    );
+    let shown = |p: &Path| p.to_string_lossy().into_owned();
+    ui.run_required(&plan::tar_extract_argv(orig, &shown(&unpacked)), repo)?;
+    // gbp strips a tarball's single top directory.
+    let mut tree_dir = unpacked.clone();
+    if ui.dry_run {
+        tree_dir = unpacked.join("<top-dir>");
+        eprintln!(
+            "note: a real run adds from the tarball's top directory, as gbp does, \
+             when the tarball has only one"
+        );
+    } else {
+        let entries: Vec<_> = std::fs::read_dir(&unpacked)?.flatten().collect();
+        if let [only] = entries.as_slice()
+            && only.path().is_dir()
+        {
+            tree_dir = only.path();
+        }
+    }
+    ui.run_required(
+        &plan::git_add_tree_argv(&shown(&git_dir), &shown(&tree_dir), &shown(&index)),
+        repo,
+    )?;
+    let (code, out) = ui.run_capture(
+        &plan::git_write_tree_argv(&shown(&git_dir), &shown(&index)),
+        repo,
+    )?;
+    if ui.dry_run {
+        return Ok(());
+    }
+    let tree = out.trim();
+    let expected = git::rev_parse(repo, &format!("{commit}^{{tree}}"));
+    if code != 0 || expected.as_deref() != Some(tree) {
+        return Err(format!(
+            "{commit} is not {orig} as gbp would have imported it (tree {tree}, \
+             commit's {}); it was not tagged. A gbp.conf filter, which fixup does not \
+             apply, also gives another tree",
+            expected.unwrap_or_default()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Create `debian/salsa-ci.yml` when a Debian branch has none,
 /// returning whether the file is there afterwards.
 ///
@@ -1739,6 +2061,26 @@ fn commit_copyright(
     ui.run_required(&plan::commit_file_argv(subject, rel), repo)
 }
 
+/// What the archive's orig tarball is fetched for, which sets how
+/// [`archive_origs`] and [`ensure_archive_orig`] word their steps and
+/// prompt: a build the upload will leave the orig out of, or `fixup`
+/// restoring an upstream import from it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum OrigFor {
+    Build,
+    Restore,
+}
+
+impl OrigFor {
+    /// The local orig tarball, as the messages name it.
+    fn ours(self) -> &'static str {
+        match self {
+            OrigFor::Build => "this build's",
+            OrigFor::Restore => "the local one",
+        }
+    }
+}
+
 /// One of the archive's source packages for this upstream version, and
 /// the orig files its `.dsc` lists.
 type ArchiveOrigs = (
@@ -1752,7 +2094,11 @@ type ArchiveOrigs = (
 /// one, whose orig ships with the upload), for a native package, under
 /// `--dry-run` (which narrates the commands), and when the archive can't
 /// be read, which is a warning.
-fn archive_origs(ui: &Ui, repo: &Path) -> Result<Vec<ArchiveOrigs>, Box<dyn std::error::Error>> {
+fn archive_origs(
+    ui: &Ui,
+    repo: &Path,
+    purpose: OrigFor,
+) -> Result<Vec<ArchiveOrigs>, Box<dyn std::error::Error>> {
     use crate::archiveorig as ao;
     let (package, version) = top_package_version(repo)?;
     if !version.contains('-') {
@@ -1768,7 +2114,12 @@ fn archive_origs(ui: &Ui, repo: &Path) -> Result<Vec<ArchiveOrigs>, Box<dyn std:
             }
         }
     }
-    ui.step("Check that the orig tarball is the archive's, which the upload leaves out");
+    ui.step(match purpose {
+        OrigFor::Build => "Check that the orig tarball is the archive's, which the upload leaves out",
+        OrigFor::Restore => {
+            "Check the orig tarball against the archive's, the bytes the restored refs are made from"
+        }
+    });
     status_line(ui, "Comparing the orig tarball with the archive's ...");
     let (code, out) = ui.run_capture(&ao::rmadison_argv(&package), repo)?;
     if ui.dry_run {
@@ -1776,13 +2127,14 @@ fn archive_origs(ui: &Ui, repo: &Path) -> Result<Vec<ArchiveOrigs>, Box<dyn std:
         let pool = format!("{}/{}", ao::MIRROR, ao::pool_dir("<area>", &package));
         ui.show_command(&ao::curl_argv(&format!("{pool}/{package}_<version>.dsc")));
         ui.show_command(&ao::sha256sum_argv(&format!(
-            "../{package}_<upstream>.orig.tar.*"
+            "../{package}_<upstream>.orig.tar.<ext>"
         )));
         eprintln!(
             "note: when the archive has this upstream version and its .dsc lists other orig \
              files than these, a real run downloads the archive's (curl -o \
-             ../<name>.dbranch-download), checks each with sha256sum, moves this build's aside \
-             (mv ../<name> ../<name>.dbranch-replaced) and puts the downloads in place"
+             ../<name>.dbranch-download), checks each with sha256sum, moves a local one that \
+             differs aside (mv ../<name> ../<name>.dbranch-replaced) and puts the downloads in \
+             place"
         );
         return Ok(Vec::new());
     }
@@ -1838,6 +2190,7 @@ fn ensure_archive_orig(
     repo: &Path,
     assume_yes: bool,
     archives: &[ArchiveOrigs],
+    purpose: OrigFor,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     use crate::archiveorig::{self as ao, Verdict};
     // rmadison lists the oldest suite first; the newest version wins.
@@ -1879,12 +2232,21 @@ fn ensure_archive_orig(
         .iter()
         .map(|o| format!("{} (sha256 {})", o.name, o.sha256))
         .collect();
-    println!(
-        "The archive has {} for {package} {upstream} ({}), and this build would use {here}: \
-         dak rejects an upload whose .dsc names an orig the pool doesn't have as it is.",
-        listed.join(", "),
-        archive.version
-    );
+    match purpose {
+        OrigFor::Build => println!(
+            "The archive has {} for {package} {upstream} ({}), and this build would use {here}: \
+             dak rejects an upload whose .dsc names an orig the pool doesn't have as it is.",
+            listed.join(", "),
+            archive.version
+        ),
+        OrigFor::Restore => println!(
+            "The archive has {} for {package} {upstream} ({}), and here there is {here}: \
+             the restored refs are made from the archive's, so pristine-tar regenerates the \
+             pool's bytes.",
+            listed.join(", "),
+            archive.version
+        ),
+    }
 
     let downloads: Vec<(String, String, Vec<String>, Vec<String>)> = theirs
         .iter()
@@ -1912,7 +2274,13 @@ fn ensure_archive_orig(
     } else if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         false
     } else {
-        ui.confirm("Download the archive's orig and move this build's aside?")
+        ui.confirm(&match ours.is_empty() {
+            true => "Download the archive's orig?".to_string(),
+            false => format!(
+                "Download the archive's orig and move {} aside?",
+                purpose.ours()
+            ),
+        })
     };
     if !use_archive {
         let mut steps: Vec<String> = Vec::new();
@@ -1926,11 +2294,11 @@ fn ensure_archive_orig(
                 .iter()
                 .map(|(_, _, _, place)| crate::ui::command_line(place)),
         );
-        return Err(format!(
-            "the orig tarball is not the archive's; run, from the repository:\n  {}",
-            steps.join("\n  ")
-        )
-        .into());
+        let why = match ours.is_empty() {
+            true => "there is no orig tarball here",
+            false => "the orig tarball is not the archive's",
+        };
+        return Err(format!("{why}; run, from the repository:\n  {}", steps.join("\n  ")).into());
     }
 
     // Every download checked before anything of ours moves.
@@ -1952,13 +2320,18 @@ fn ensure_archive_orig(
         for (partial, ..) in &downloads {
             let _ = std::fs::remove_file(repo.join(partial));
         }
-        return Err(
-            format!("{e}; the downloads were removed, and this build's orig is untouched").into(),
-        );
+        return Err(format!(
+            "{e}; the downloads were removed, and {} orig is untouched",
+            purpose.ours()
+        )
+        .into());
     }
-    ui.step(match aside.is_empty() {
-        true => "Put the archive's orig in place",
-        false => "Put the archive's orig in place, keeping this build's beside it",
+    ui.step(&match aside.is_empty() {
+        true => "Put the archive's orig in place".to_string(),
+        false => format!(
+            "Put the archive's orig in place, keeping {} beside it",
+            purpose.ours()
+        ),
     });
     for argv in &aside {
         ui.run_required(argv, repo)?;
@@ -1987,7 +2360,7 @@ fn ensure_built_dsc_uses_archive_orig(
     let Ok(dsc) = std::fs::read_to_string(&dsc_path) else {
         return Ok(false); // nothing built: ensure_source deals with that
     };
-    let archives = archive_origs(ui, repo)?;
+    let archives = archive_origs(ui, repo, OrigFor::Build)?;
     let ours = ao::dsc_origs(&dsc, &package, ao::upstream_version(&version));
     if archives.is_empty()
         || archives
@@ -2000,7 +2373,7 @@ fn ensure_built_dsc_uses_archive_orig(
         "{} names another orig tarball than the archive's; rebuilding the source package",
         dsc_path.display()
     );
-    ensure_archive_orig(ui, repo, assume_yes, &archives)?;
+    ensure_archive_orig(ui, repo, assume_yes, &archives, OrigFor::Build)?;
     // The orig was settled just now, so the source stage needn't ask again.
     source_stage(ui, repo, false, upstream_git, false, assume_yes, since)?;
     Ok(true)
@@ -2519,6 +2892,21 @@ fn sync_release_branches(
     version: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     check_remote_not_ahead(ui, repo, remote, current, true)?;
+    bring_in_release_branches(ui, repo, remote, current, cfg, version)
+}
+
+/// The second half of [`sync_release_branches`], for a remote already
+/// fetched: track the upstream branch, and `pristine-tar` when gbp.conf
+/// turns it on, where only `remote` has them, fast-forward them where
+/// behind, and stop where they have diverged.
+fn bring_in_release_branches(
+    ui: &Ui,
+    repo: &Path,
+    remote: &str,
+    current: &str,
+    cfg: &gbpconf::GbpConfig,
+    version: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut branches = Vec::new();
     if version.contains('-') {
         branches.push(cfg.upstream_branch_name().to_string());
@@ -4147,8 +4535,8 @@ fn source_stage(
     // An upload that leaves the orig out relies on dak finding the very
     // same file in the pool.
     let replaced = check_archive_orig && {
-        let archives = archive_origs(ui, repo)?;
-        ensure_archive_orig(ui, repo, assume_yes, &archives)?
+        let archives = archive_origs(ui, repo, OrigFor::Build)?;
+        ensure_archive_orig(ui, repo, assume_yes, &archives, OrigFor::Build)?
     };
     let no_pre_clean = git::pristine(repo);
     ui.step(&source_step(include_orig, no_pre_clean));
@@ -5254,7 +5642,7 @@ mod tests {
         git(p, &["add", "-A"]);
         git(p, &["commit", "-qm", "add packaging"]);
         // noble exists locally in setup().
-        fixup(&ui_dry(), p, vec!["noble".to_string()]).unwrap();
+        fixup(&ui_dry(), p, vec!["noble".to_string()], None).unwrap();
     }
 
     #[test]
@@ -5280,14 +5668,14 @@ mod tests {
     #[test]
     fn fixup_unknown_branch_errors() {
         let dir = setup();
-        assert!(fixup(&ui_dry(), dir.path(), vec!["ubuntu/nope".to_string()]).is_err());
+        assert!(fixup(&ui_dry(), dir.path(), vec!["ubuntu/nope".to_string()], None).is_err());
     }
 
     #[test]
     fn fixup_without_debian_dir_errors() {
         // A directory with no debian/ (wrong repo) is rejected up front.
         let dir = tempfile::tempdir().unwrap();
-        assert!(fixup(&ui_dry(), dir.path(), vec!["noble".to_string()]).is_err());
+        assert!(fixup(&ui_dry(), dir.path(), vec!["noble".to_string()], None).is_err());
     }
 
     #[test]
@@ -6722,7 +7110,11 @@ E: damo: an-error\n";
     #[test]
     fn a_dry_run_narrates_the_archive_orig_comparison() {
         let d = setup();
-        assert!(archive_origs(&ui_dry(), d.path()).unwrap().is_empty());
+        assert!(
+            archive_origs(&ui_dry(), d.path(), OrigFor::Build)
+                .unwrap()
+                .is_empty()
+        );
         // A native package has no orig to compare.
         std::fs::write(
             d.path().join("debian/changelog"),
@@ -6730,7 +7122,11 @@ E: damo: an-error\n";
              -- M <m@x>  Wed, 17 Jun 2026 17:28:43 +0100\n",
         )
         .unwrap();
-        assert!(archive_origs(&ui_real(), d.path()).unwrap().is_empty());
+        assert!(
+            archive_origs(&ui_real(), d.path(), OrigFor::Build)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

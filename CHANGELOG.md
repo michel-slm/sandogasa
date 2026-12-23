@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### dbranch fixup restores an upstream import that was never pushed
+
+A package whose maintainer imported a new upstream but never pushed
+the upstream tag, the `upstream` branch or the `pristine-tar` entry
+could not be built with `gbp buildpackage --git-pristine-tar` from
+another clone, and getting them back meant running `gbp import-orig`
+again and reverting the merge it made on the Debian branch.
+archlinux-keyring 0~20260909-1, in unstable, was one. `dbranch fixup`
+on the Debian branch now restores them for the top changelog version,
+without touching the Debian branch: it brings in what the remote has,
+then tags the upstream commit the Debian branch already merged, after
+checking it against the archive's orig tarball, moves the upstream
+branch to it, and commits the archive's tarball to `pristine-tar`.
+The tag gets gbp's message, signing and date, so the refs are what
+`gbp import-orig` made, and the tarball `pristine-tar` regenerates is
+the pool's. Only when no merge names the tag is the tarball imported
+afresh, with `gbp import-orig --no-merge`. Component tarballs and a
+gbp.conf `filter` are not handled yet, and stop the restore before
+anything is made. `fixup` gains `--remote <name>` for the remote to
+look at when something is missing; `dbranch update --stage tag`
+publishes the result (Resolves #380).
+
 ### dbranch's tag stage pushes the release to the packaging remote
 
 After `dbranch update --stage tag` or `rebuild --stage tag`, the new

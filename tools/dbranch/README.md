@@ -182,7 +182,8 @@ dbranch clone <url> [<dir>] [--upstream-version <v>]
     [--from-upstream-packaging | --fresh]
     [--salsa <namespace>] [--mr] [--mrconfig <path>]
     [--dry-run] [--explain] [--quiet]
-dbranch fixup [<branch>...] [-C <dir>] [--dry-run] [--explain] [--quiet]
+dbranch fixup [<branch>...] [-C <dir>] [--remote <name>]
+    [--dry-run] [--explain] [--quiet]
 dbranch rebuild [<branch>...] [--stage <list>] [-C <dir>]
     [--source <branch>] [--remote <name>] [--nowait]
     [--refresh-chroot | --no-refresh-chroot] [--urgency <level>]
@@ -339,6 +340,44 @@ from upstream's git, gbp.conf's `upstream-branch` — the name of
 upstream's own mainline, which gbp otherwise looks for under the
 branch name `upstream`. It checks each branch out, adjusts, and
 commits what changed (idempotent; defaults to the current branch).
+
+On the Debian packaging branch, `fixup` also restores what the import
+of the top changelog version's upstream left out, when a maintainer
+never pushed it: the upstream tag, the upstream branch at that tag,
+and the `pristine-tar` entry for the orig tarball. The Debian branch
+is left alone. When something is missing here, it first runs
+`git fetch --tags <remote>` and tracks or fast-forwards the upstream
+and `pristine-tar` branches the remote has, so only what exists
+nowhere is made, and recreates that as `gbp import-orig` made it. With
+several remotes and none it can pick, it stops before making anything
+and asks for `--remote`; with no remote at all, it restores from what
+is here.
+
+- the upstream commit is the one the Debian branch merged, found by
+  gbp's merge message (`Update upstream source from tag '<tag>'`, or
+  git's `Merge tag '<tag>'`, with or without ` into <branch>`), and
+  checked against the archive's orig
+  tarball, unpacked and added to a scratch index as gbp adds it
+  (`tar -xf`, `git add -A -f .`, `git write-tree`); a commit that
+  differs is not tagged;
+- the tag is `git tag -a` (`-s` with gbp's `sign-tags`) with gbp's
+  message, `Upstream version <version>`, dated as the upstream commit
+  (`GIT_COMMITTER_DATE`);
+- the upstream branch is created at the tag, or fast-forwarded to it;
+  one that has diverged is left as it is, with a warning;
+- the `pristine-tar` entry is `pristine-tar commit` of the archive's
+  own tarball, downloaded and checked as the source stage does (it
+  asks first), dated the same, so it regenerates the pool's bytes.
+
+When no merge names the tag, the tarball is imported afresh with
+`gbp import-orig --no-merge`, onto the upstream branch; without one,
+`fixup` stops and asks for it to be created. Component tarballs
+(`<package>_<version>.orig-<component>.tar.*`) are not restored: with
+one present, `fixup` stops before making anything. Neither is a
+gbp.conf `filter` applied, so a commit imported with one does not match
+the tarball and is not tagged. A repository packaged from upstream's
+git is left alone. Publish the result, with the Debian tag if that is
+missing too, with `dbranch update --stage tag`.
 
 `update [<branch>]` updates the **Debian** branch (`master`/`main`/
 `debian/unstable`, default the current branch) to a new upstream:

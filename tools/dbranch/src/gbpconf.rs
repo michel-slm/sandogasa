@@ -24,6 +24,8 @@ pub struct GbpConfig {
     /// The format naming upstream's release tags (`v%(version)s`).
     pub upstream_tag: Option<String>,
     pub pristine_tar: Option<bool>,
+    /// Whether gbp signs the tags it makes (`sign-tags`).
+    pub sign_tags: Option<bool>,
 }
 
 impl GbpConfig {
@@ -36,6 +38,7 @@ impl GbpConfig {
             upstream_branch: self.upstream_branch.or(fallback.upstream_branch),
             upstream_tag: self.upstream_tag.or(fallback.upstream_tag),
             pristine_tar: self.pristine_tar.or(fallback.pristine_tar),
+            sign_tags: self.sign_tags.or(fallback.sign_tags),
         }
     }
 
@@ -165,6 +168,7 @@ pub fn parse(text: &str) -> GbpConfig {
             "upstream-branch" => cfg.upstream_branch = Some(val),
             "upstream-tag" => cfg.upstream_tag = Some(val),
             "pristine-tar" => cfg.pristine_tar = Some(is_truthy(&val)),
+            "sign-tags" => cfg.sign_tags = Some(is_truthy(&val)),
             _ => {}
         }
     }

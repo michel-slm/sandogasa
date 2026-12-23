@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! `dbranch fixup` on the Debian branch: restore the upstream tag,
+//! branch and pristine-tar entry the current version's import left
+//! out. The repository and its remote are on disk, git and tar are the
+//! real ones, and `gbp` and `pristine-tar` are stubs recording their
+//! calls, so nothing reaches the network.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// damo 1.0-1 on `main`, with upstream 1.0 imported the way `gbp
+/// import-orig` does it (an upstream commit merged by "Update upstream
+/// source from tag 'upstream/1.0'"), but no `upstream/1.0` tag, no
+/// `upstream` branch and no `pristine-tar` branch: what a maintainer
+/// who never pushed them leaves. `../damo_1.0.orig.tar.gz` is the
+/// tarball the import came from; `remote.git` is `origin`, holding
+/// `main` only.
+fn fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let p = &dir.path().join("pkg");
+    std::fs::create_dir_all(p).unwrap();
+    git(dir.path(), &["init", "-q", "--bare", "remote.git"]);
+    git(p, &["init", "-q", "-b", "upstream"]);
+    for (k, v) in [
+        ("user.name", "T"),
+        ("user.email", "t@x"),
+        ("commit.gpgsign", "false"),
+        ("tag.gpgsign", "false"),
+    ] {
+        git(p, &["config", k, v]);
+    }
+    git(
+        p,
+        &[
+            "remote",
+            "add",
+            "origin",
+            dir.path().join("remote.git").to_str().unwrap(),
+        ],
+    );
+    // The upstream tarball, and its import.
+    let src = dir.path().join("src/damo-1.0");
+    std::fs::create_dir_all(src.join("lib")).unwrap();
+    std::fs::write(src.join("README"), "damo\n").unwrap();
+    std::fs::write(src.join("lib/damo.c"), "int main;\n").unwrap();
+    // Ignored by a .gitignore in the tarball, and imported anyway.
+    std::fs::write(src.join(".gitignore"), "*.o\n").unwrap();
+    std::fs::write(src.join("lib/prebuilt.o"), "obj\n").unwrap();
+    let ok = Command::new("tar")
+        .args(["-czf", "damo_1.0.orig.tar.gz", "-C", "src", "damo-1.0"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    // An older release first, so a branch can be behind 1.0.
+    std::fs::write(p.join("README"), "damo 0.9\n").unwrap();
+    git(p, &["add", "README"]);
+    git(p, &["commit", "-qm", "New upstream version 0.9"]);
+    for f in ["README", "lib/damo.c", ".gitignore", "lib/prebuilt.o"] {
+        std::fs::create_dir_all(p.join(f).parent().unwrap()).unwrap();
+        std::fs::copy(src.join(f), p.join(f)).unwrap();
+    }
+    git(p, &["add", "-A", "-f"]);
+    let ok = Command::new("git")
+        .args(["commit", "-qm", "New upstream version 1.0"])
+        .env("GIT_AUTHOR_DATE", "1788983049 +0100")
+        .env("GIT_COMMITTER_DATE", "1788983049 +0100")
+        .current_dir(p)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    // The Debian branch merges it.
+    git(p, &["switch", "-q", "-c", "main"]);
+    std::fs::create_dir_all(p.join("debian")).unwrap();
+    std::fs::write(
+        p.join("debian/changelog"),
+        "damo (1.0-1) unstable; urgency=medium\n\n  * Initial release.\n\n \
+         -- T <t@x>  Fri, 13 Nov 2026 21:19:42 +0000\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("debian/control"),
+        "Source: damo\nMaintainer: T <t@x>\n\nPackage: damo\nArchitecture: any\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("debian/gbp.conf"),
+        "[DEFAULT]\ndebian-branch = main\nupstream-branch = upstream\npristine-tar = True\n",
+    )
+    .unwrap();
+    std::fs::write(p.join("debian/salsa-ci.yml"), "---\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "packaging"]);
+    git(p, &["branch", "-q", "-D", "upstream"]);
+    git(p, &["push", "-q", "-u", "origin", "main"]);
+    dir
+}
+
+/// The upstream commit the fixture's Debian branch merged.
+fn upstream_commit(dir: &tempfile::TempDir) -> String {
+    let p = dir.path().join("pkg");
+    git_out(
+        &p,
+        &[
+            "log",
+            "--format=%H",
+            "-1",
+            "--grep=New upstream version 1.0",
+            "main",
+        ],
+    )
+    .unwrap()
+}
+
+/// Make the Debian branch's merge of upstream 1.0 (gbp's, as the
+/// fixture lacks one until here): the upstream commit stays the
+/// second parent.
+fn merge_upstream(dir: &tempfile::TempDir, subject: &str) {
+    let p = &dir.path().join("pkg");
+    let upstream = upstream_commit(dir);
+    // Rebuild main as packaging + merge, the shape gbp leaves.
+    git(p, &["checkout", "-q", "--orphan", "packaging"]);
+    git(p, &["rm", "-rq", "--cached", "."]);
+    for f in ["README", "lib/damo.c", ".gitignore", "lib/prebuilt.o"] {
+        let _ = std::fs::remove_file(p.join(f));
+    }
+    git(p, &["add", "debian"]);
+    git(p, &["commit", "-qm", "packaging"]);
+    git(
+        p,
+        &[
+            "merge",
+            "-q",
+            "--allow-unrelated-histories",
+            "-m",
+            subject,
+            &upstream,
+        ],
+    );
+    git(p, &["branch", "-q", "-M", "main"]);
+    git(p, &["push", "-q", "-f", "origin", "main"]);
+}
+
+/// Stub `gbp` and `pristine-tar`, recording their calls and the dates
+/// they were given; git, tar, gzip and env are the real ones.
+fn stubs(state: &Path) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = state.join("calls");
+    let calls = calls.display();
+    for name in ["gbp", "pristine-tar"] {
+        sandogasa_config::test_support::install_stand_in(
+            &dir.path().join(name),
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n\
+                 echo \"{name} $* [$GIT_AUTHOR_DATE]\" >> {calls}\n"
+            ),
+        );
+    }
+    for tool in ["git", "tar", "gzip", "env"] {
+        std::os::unix::fs::symlink(which(tool), dir.path().join(tool)).unwrap();
+    }
+    // The archive, for a test that writes what rmadison and the .dsc say.
+    if state.join("rmadison.out").exists() {
+        let s = state.display();
+        for (name, answer) in [("rmadison", "rmadison.out"), ("curl", "archive.dsc")] {
+            sandogasa_config::test_support::install_stand_in(
+                &dir.path().join(name),
+                &format!(
+                    "#!/bin/sh
+echo \"{name} $*\" >> {calls}\n\
+                     while IFS= read -r l; do echo \"$l\"; done < {s}/{answer}\n"
+                ),
+            );
+        }
+        std::os::unix::fs::symlink(which("sha256sum"), dir.path().join("sha256sum")).unwrap();
+    }
+    dir
+}
+
+fn which(name: &str) -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| panic!("{name} not found"))
+}
+
+/// Run `dbranch fixup` with `args`, returning success, the output and
+/// the stubs' calls.
+fn fixup(dir: &tempfile::TempDir, args: &[&str]) -> (bool, String, String) {
+    let bin = stubs(dir.path());
+    let out = Command::new(env!("CARGO_BIN_EXE_dbranch"))
+        .args(["--no-defaults", "fixup"])
+        .args(args)
+        .current_dir(dir.path().join("pkg"))
+        .env("PATH", bin.path())
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text, calls)
+}
+
+#[test]
+fn the_merged_upstream_commit_is_tagged_and_restored_as_gbp_made_it() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let p = &dir.path().join("pkg");
+    let main = git_out(p, &["rev-parse", "main"]);
+    let (ok, out, calls) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    let upstream = upstream_commit(&dir);
+    // The tag: annotated with gbp's message, dated as the import.
+    assert_eq!(
+        git_out(p, &["rev-parse", "upstream/1.0^{commit}"]).as_deref(),
+        Some(upstream.as_str())
+    );
+    let tag = git_out(p, &["cat-file", "-p", "upstream/1.0"]).unwrap();
+    assert!(tag.contains("tagger T <t@x> 1788983049 +0100"), "{tag}");
+    assert!(tag.ends_with("Upstream version 1.0"), "{tag}");
+    // The branch, and the pristine-tar entry from the tarball.
+    assert_eq!(
+        git_out(p, &["rev-parse", "upstream"]).as_deref(),
+        Some(upstream.as_str())
+    );
+    assert_eq!(
+        calls.trim(),
+        "pristine-tar commit ../damo_1.0.orig.tar.gz upstream/1.0 [1788983049 +0100]",
+        "{out}"
+    );
+    // The Debian branch is left alone, and the push suggested.
+    assert_eq!(git_out(p, &["rev-parse", "main"]), main);
+    // The tag stage picks origin itself, so no --remote is suggested.
+    assert!(out.contains("dbranch update --stage tag\n"), "{out}");
+}
+
+#[test]
+fn a_tag_merged_by_hand_is_recognized() {
+    // git leaves " into <branch>" out for master (merge.suppressDest),
+    // gbp's merge-mode = merge included.
+    for subject in [
+        "Merge tag 'upstream/1.0' into main",
+        "Merge tag 'upstream/1.0'",
+    ] {
+        let dir = fixture();
+        merge_upstream(&dir, subject);
+        let (ok, out, calls) = fixup(&dir, &[]);
+        assert!(ok, "{out}");
+        assert!(!calls.contains("import-orig"), "{subject}: {calls}");
+        let p = &dir.path().join("pkg");
+        assert_eq!(
+            git_out(p, &["rev-parse", "upstream/1.0^{commit}"]),
+            Some(upstream_commit(&dir)),
+            "{subject}"
+        );
+    }
+}
+
+#[test]
+fn a_merge_of_another_tag_is_not_taken_for_this_one() {
+    let dir = fixture();
+    merge_upstream(&dir, "Merge tag 'upstream/1.0.1'");
+    let p = &dir.path().join("pkg");
+    git(p, &["branch", "upstream", "main^2~1"]);
+    let (ok, out, calls) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    assert!(calls.contains("gbp import-orig --no-merge"), "{calls}");
+}
+
+#[test]
+fn a_signed_tag_follows_gbps_sign_tags() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    std::fs::write(
+        dir.path().join(".gbp.conf"),
+        "[DEFAULT]\nsign-tags = True\n",
+    )
+    .unwrap();
+    let (ok, out, _) = fixup(&dir, &["--dry-run"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("git tag -s -m 'Upstream version 1.0' upstream/1.0"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_dry_run_shows_each_step_and_changes_nothing() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let (ok, out, calls) = fixup(&dir, &["--dry-run"]);
+    assert!(ok, "{out}");
+    for step in [
+        "$ git fetch --tags origin",
+        "$ tar -xf ../damo_1.0.orig.tar.gz -C ",
+        "add -A -f .",
+        "write-tree",
+        "$ env 'GIT_COMMITTER_DATE=1788983049 +0100' git tag -a -m 'Upstream version 1.0' upstream/1.0 ",
+        "$ git branch upstream upstream/1.0",
+        "pristine-tar commit ../damo_1.0.orig.tar.gz upstream/1.0",
+    ] {
+        assert!(out.contains(step), "{step}\n{out}");
+    }
+    // Which top directory gbp strips is only known once unpacked.
+    assert!(out.contains("/unpacked/<top-dir>' --git-dir="), "{out}");
+    assert!(
+        out.contains("note: a real run adds from the tarball's top directory"),
+        "{out}"
+    );
+    assert!(calls.is_empty(), "{calls}");
+    let p = &dir.path().join("pkg");
+    assert!(git_out(p, &["rev-parse", "-q", "--verify", "upstream/1.0"]).is_none());
+}
+
+#[test]
+fn a_dry_run_without_the_orig_names_it_by_a_placeholder_not_a_glob() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    std::fs::remove_file(dir.path().join("damo_1.0.orig.tar.gz")).unwrap();
+    let (ok, out, _) = fixup(&dir, &["--dry-run", "--remote", "origin"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("$ tar -xf '../damo_1.0.orig.tar.<ext>' -C "),
+        "{out}"
+    );
+    assert!(!out.contains(".orig.tar.*"), "{out}");
+    // A remote given is passed on to the tag stage.
+    assert!(
+        out.contains("dbranch update --stage tag --remote origin\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_merged_commit_that_is_not_the_tarball_is_not_tagged() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    // The tarball says otherwise.
+    let src = dir.path().join("src/damo-1.0");
+    std::fs::write(src.join("README"), "something else\n").unwrap();
+    let ok = Command::new("tar")
+        .args(["-czf", "damo_1.0.orig.tar.gz", "-C", "src", "damo-1.0"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let (ok, out, calls) = fixup(&dir, &[]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("is not ../damo_1.0.orig.tar.gz as gbp would have imported it"),
+        "{out}"
+    );
+    let p = &dir.path().join("pkg");
+    assert!(git_out(p, &["rev-parse", "-q", "--verify", "upstream/1.0"]).is_none());
+    assert!(calls.is_empty(), "{calls}");
+}
+
+#[test]
+fn without_a_merge_the_tarball_is_imported_without_merging() {
+    // The fixture's main has the upstream commit as plain history, not
+    // gbp's merge.
+    let dir = fixture();
+    let p = &dir.path().join("pkg");
+    // An upstream branch at 0.9 to import onto.
+    git(p, &["branch", "upstream", "main~2"]);
+    let (ok, out, calls) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    assert_eq!(
+        calls.trim(),
+        "gbp import-orig --no-merge ../damo_1.0.orig.tar.gz []",
+        "{out}"
+    );
+}
+
+#[test]
+fn without_a_merge_or_an_upstream_branch_it_stops_naming_the_remedy() {
+    // gbp import-orig refuses a repository with no upstream branch.
+    let dir = fixture();
+    let (ok, out, calls) = fixup(&dir, &[]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("there is no upstream branch to import ../damo_1.0.orig.tar.gz onto"),
+        "{out}"
+    );
+    assert!(out.contains("git branch upstream <commit>"), "{out}");
+    assert!(calls.is_empty(), "{calls}");
+}
+
+#[test]
+fn with_several_remotes_and_no_terminal_nothing_is_made() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let p = &dir.path().join("pkg");
+    let url = dir.path().join("remote.git");
+    git(p, &["remote", "add", "salsa", url.to_str().unwrap()]);
+    // Both hold main and it tracks neither, so either could be the
+    // packaging remote.
+    git(p, &["fetch", "-q", "salsa"]);
+    git(p, &["branch", "-q", "--unset-upstream", "main"]);
+    let (ok, out, calls) = fixup(&dir, &[]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("the import of upstream 1.0 is incomplete here"),
+        "{out}"
+    );
+    assert!(out.contains("--remote"), "{out}");
+    assert!(calls.is_empty(), "{calls}");
+    assert!(git_out(p, &["rev-parse", "-q", "--verify", "upstream/1.0"]).is_none());
+    // A remote given settles it.
+    let (ok, out, _) = fixup(&dir, &["--remote", "salsa"]);
+    assert!(ok, "{out}");
+    assert!(git_out(p, &["rev-parse", "-q", "--verify", "upstream/1.0"]).is_some());
+    assert!(
+        out.contains("dbranch update --stage tag --remote salsa"),
+        "{out}"
+    );
+}
+
+#[test]
+fn component_tarballs_are_refused_before_anything_is_made() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    std::fs::write(dir.path().join("damo_1.0.orig-vendor.tar.gz"), "x").unwrap();
+    std::fs::write(dir.path().join("damo_1.0.orig-vendor.tar.gz.asc"), "x").unwrap();
+    let (ok, out, calls) = fixup(&dir, &[]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("component tarballs (damo_1.0.orig-vendor.tar.gz), which fixup"),
+        "{out}"
+    );
+    assert!(calls.is_empty(), "{calls}");
+    let p = &dir.path().join("pkg");
+    assert!(git_out(p, &["rev-parse", "-q", "--verify", "upstream/1.0"]).is_none());
+}
+
+#[test]
+fn what_the_remote_has_is_brought_in_rather_than_made_again() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let p = &dir.path().join("pkg");
+    let upstream = upstream_commit(&dir);
+    // Pushed from elsewhere, with pristine-tar's entry.
+    git(p, &["tag", "-a", "-m", "theirs", "upstream/1.0", &upstream]);
+    git(p, &["push", "-q", "origin", "upstream/1.0"]);
+    git(
+        p,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{upstream}:refs/heads/upstream"),
+        ],
+    );
+    git(p, &["checkout", "-q", "--orphan", "pristine-tar"]);
+    git(p, &["rm", "-rq", "--cached", "."]);
+    std::fs::write(p.join("damo_1.0.orig.tar.gz.id"), "x\n").unwrap();
+    git(p, &["add", "damo_1.0.orig.tar.gz.id"]);
+    git(p, &["commit", "-qm", "pristine-tar data"]);
+    git(p, &["push", "-q", "origin", "pristine-tar"]);
+    git(p, &["switch", "-q", "-f", "main"]);
+    git(p, &["branch", "-q", "-D", "pristine-tar"]);
+    git(p, &["tag", "-d", "upstream/1.0"]);
+    let (ok, out, calls) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    assert!(calls.is_empty(), "{calls}");
+    assert!(!out.contains("Restore"), "{out}");
+    let tag = git_out(p, &["cat-file", "-p", "upstream/1.0"]).unwrap();
+    assert!(tag.ends_with("theirs"), "{tag}");
+    assert!(git_out(p, &["rev-parse", "pristine-tar"]).is_some());
+}
+
+#[test]
+fn an_upstream_branch_behind_the_tag_is_fast_forwarded() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let p = &dir.path().join("pkg");
+    let upstream = upstream_commit(&dir);
+    git(p, &["branch", "upstream", &format!("{upstream}^")]);
+    let (ok, out, _) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    assert_eq!(git_out(p, &["rev-parse", "upstream"]), Some(upstream));
+}
+
+#[test]
+fn a_diverged_upstream_branch_is_left_with_a_warning() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let p = &dir.path().join("pkg");
+    let upstream = upstream_commit(&dir);
+    let other = git_out(
+        p,
+        &[
+            "commit-tree",
+            "-m",
+            "someone else's",
+            &format!("{upstream}^{{tree}}"),
+        ],
+    )
+    .unwrap();
+    git(p, &["branch", "upstream", &other]);
+    let (ok, out, _) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("upstream has diverged from upstream/1.0"),
+        "{out}"
+    );
+    assert_eq!(git_out(p, &["rev-parse", "upstream"]), Some(other));
+}
+
+#[test]
+fn a_complete_import_is_left_alone() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let (ok, out, _) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    // pristine-tar is a stub, so add its entry by hand.
+    let p = &dir.path().join("pkg");
+    git(p, &["checkout", "-q", "--orphan", "pristine-tar"]);
+    git(p, &["rm", "-rq", "--cached", "."]);
+    std::fs::write(p.join("damo_1.0.orig.tar.gz.delta"), "x\n").unwrap();
+    git(p, &["add", "damo_1.0.orig.tar.gz.delta"]);
+    git(p, &["commit", "-qm", "pristine-tar data"]);
+    git(p, &["switch", "-q", "-f", "main"]);
+    std::fs::remove_file(dir.path().join("calls")).unwrap();
+    // Complete here, so the remote isn't fetched: an unreachable one
+    // doesn't matter.
+    git(
+        p,
+        &["remote", "set-url", "origin", "/nonexistent/remote.git"],
+    );
+    let (ok, out, calls) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    assert!(calls.is_empty(), "{calls}");
+    assert!(!out.contains("Restore"), "{out}");
+    assert!(!out.contains("git fetch"), "{out}");
+}
+
+#[test]
+fn without_a_terminal_a_missing_orig_stops_with_the_download_commands() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let orig = dir.path().join("damo_1.0.orig.tar.gz");
+    let sum = Command::new("sha256sum").arg(&orig).output().unwrap();
+    let sum = String::from_utf8_lossy(&sum.stdout);
+    let sum = sum.split_whitespace().next().unwrap();
+    std::fs::remove_file(&orig).unwrap();
+    std::fs::write(
+        dir.path().join("rmadison.out"),
+        "damo | 1.0-1 | unstable | source\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("archive.dsc"),
+        format!(
+            "Format: 3.0 (quilt)\nSource: damo\nVersion: 1.0-1\nChecksums-Sha256:\n \
+             {sum} 10 damo_1.0.orig.tar.gz\n"
+        ),
+    )
+    .unwrap();
+    let (ok, out, calls) = fixup(&dir, &[]);
+    assert!(!ok, "{out}");
+    // Worded for the restore, with nothing of ours to move aside.
+    assert!(
+        out.contains("and here there is no orig tarball: the restored refs are made from"),
+        "{out}"
+    );
+    assert!(
+        out.contains("there is no orig tarball here; run, from the repository:"),
+        "{out}"
+    );
+    assert!(
+        out.contains("-o ../damo_1.0.orig.tar.gz.dbranch-download"),
+        "{out}"
+    );
+    assert!(!out.contains("dbranch-replaced"), "{out}");
+    assert!(!out.contains("this build"), "{out}");
+    assert!(!calls.contains("pristine-tar"), "{calls}");
+    let p = &dir.path().join("pkg");
+    assert!(git_out(p, &["rev-parse", "-q", "--verify", "upstream/1.0"]).is_none());
+}

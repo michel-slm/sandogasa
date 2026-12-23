@@ -363,6 +363,69 @@ pub fn commit_author_date(repo: &Path, rev: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// A commit's committer date in git's internal format
+/// (`<unix-time> <offset>`, `git log --date=raw`), which
+/// `GIT_COMMITTER_DATE` accepts back.
+pub fn commit_date_raw(repo: &Path, rev: &str) -> Option<String> {
+    let out = Command::new("git")
+        .args(["log", "-1", "--format=%cd", "--date=raw", rev])
+        .current_dir(repo)
+        .output()
+        .ok()?;
+    let date = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !date.is_empty()).then_some(date)
+}
+
+/// The upstream commit gbp merged `tag` from into `branch`: the second
+/// parent of the merge whose subject names the tag, as `gbp
+/// import-orig` writes it (`Update upstream source from tag '<tag>'`),
+/// or as git does for a tag merged by hand or by gbp's `merge-mode =
+/// merge` (`Merge tag '<tag>' into <branch>`, or `Merge tag '<tag>'`
+/// alone into a branch `merge.suppressDest` names, by default
+/// `master`).
+pub fn merged_upstream_commit(repo: &Path, branch: &str, tag: &str) -> Option<String> {
+    let out = Command::new("git")
+        .args(["log", "--merges", "--format=%P%x09%s", branch, "--"])
+        .current_dir(repo)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let gbp = format!("Update upstream source from tag '{tag}'");
+    let by_git = format!("Merge tag '{tag}'");
+    let named = |subject: &str| {
+        subject.starts_with(&gbp)
+            || subject == by_git
+            || subject.starts_with(&format!("{by_git} into "))
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| {
+            let (parents, subject) = line.split_once('\t')?;
+            if !named(subject) {
+                return None;
+            }
+            parents.split_whitespace().nth(1).map(str::to_string)
+        })
+}
+
+/// The file names in `rev`'s top tree (`git ls-tree --name-only`),
+/// empty when there is no such revision.
+pub fn top_level_names(repo: &Path, rev: &str) -> Vec<String> {
+    let out = Command::new("git")
+        .args(["ls-tree", "--name-only", rev])
+        .current_dir(repo)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The configured remotes (`git remote`), in git's (sorted) order.
 pub fn remotes(repo: &Path) -> Vec<String> {
     Command::new("git")

@@ -255,7 +255,9 @@ mean nothing.")]
         repo: PathBuf,
     },
 
-    /// Fix up gbp.conf / salsa-ci.yml on existing branch(es).
+    /// Fix up existing branch(es): gbp.conf, salsa-ci.yml, and on the
+    /// Debian branch the upstream tag, branch and pristine-tar entry
+    /// the current version's import left out.
     Fixup {
         /// Branch(es) to fix up (default: the current branch).
         #[arg(value_name = "BRANCH")]
@@ -272,6 +274,11 @@ mean nothing.")]
         /// Suppress tool output, showing it only when a step fails.
         #[arg(short, long, conflicts_with = "explain")]
         quiet: bool,
+
+        /// Git remote to look at for what it has (default: the branch's
+        /// own, else the only one; asks when several could).
+        #[arg(long, value_name = "NAME")]
+        remote: Option<String>,
 
         /// Run in this package working directory.
         #[arg(short = 'C', long, default_value = ".", value_name = "DIR")]
@@ -765,13 +772,14 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             dry_run,
             explain,
             quiet,
+            remote,
         } => {
             let ui = Ui {
                 explain,
                 dry_run,
                 quiet,
             };
-            rebuild::fixup(&ui, &repo, branches)
+            rebuild::fixup(&ui, &repo, branches, remote.as_deref())
         }
         Command::Rebuild {
             branches,
