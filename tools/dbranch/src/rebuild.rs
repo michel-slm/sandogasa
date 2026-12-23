@@ -2871,7 +2871,7 @@ fn check_before_tagged_run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let works = head_stage || stages.source || stages.build || stages.upload;
     if stages.tag && works && !remote.is_empty() {
-        check_remote_not_ahead(ui, repo, remote, branch, false)?;
+        check_remote_not_ahead(ui, repo, remote, branch, RemoteCheck::BeforeWork)?;
     }
     Ok(())
 }
@@ -3117,7 +3117,7 @@ fn sync_release_branches(
     cfg: &gbpconf::GbpConfig,
     version: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    check_remote_not_ahead(ui, repo, remote, current, true)?;
+    check_remote_not_ahead(ui, repo, remote, current, RemoteCheck::BeforeTagging)?;
     bring_in_release_branches(ui, repo, remote, current, cfg, version)
 }
 
@@ -3165,12 +3165,24 @@ fn bring_in_release_branches(
     Ok(())
 }
 
+/// When [`check_remote_not_ahead`] runs, which its step names: the
+/// stages between the two (a build, an upload) can take a while, and
+/// the second fetch, the only one for `--stage tag` alone, is for
+/// anything pushed meanwhile (#389).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteCheck {
+    /// Before the first stage that does work, in a run that tags.
+    BeforeWork,
+    /// In the tag stage, right before tagging.
+    BeforeTagging,
+}
+
 /// Fetch `remote` and fail when its copy of `branch` has commits
 /// `branch` lacks: the release would be tagged on a commit other than
 /// `remote`'s. Run before any stage that does work, and again right
-/// before tagging.
+/// before tagging ([`RemoteCheck`]).
 ///
-/// The one exception, with `rerun_ok`, is the tag stage's rerun, the
+/// The one exception, before tagging, is the tag stage's rerun, the
 /// release's Debian tag already on `branch`'s tip: `remote`'s branch
 /// holding that commit and more means someone pushed on top of the
 /// release, and the tag stage then pushes only what `remote` lacks.
@@ -3181,9 +3193,19 @@ fn check_remote_not_ahead(
     repo: &Path,
     remote: &str,
     branch: &str,
-    rerun_ok: bool,
+    when: RemoteCheck,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    ui.step(&format!("Fetch {remote}, to check {branch} has all it has"));
+    ui.step(&match when {
+        RemoteCheck::BeforeWork => {
+            format!("Fetch {remote}, to check it has no commits {branch} lacks before work starts")
+        }
+        RemoteCheck::BeforeTagging => {
+            format!(
+                "Fetch {remote} before tagging, to check nothing was pushed that {branch} lacks"
+            )
+        }
+    });
+    let rerun_ok = when == RemoteCheck::BeforeTagging;
     ui.run_required(&plan::git_fetch_tags_argv(remote), repo)?;
     let theirs = format!("{remote}/{branch}");
     let ours = format!("refs/heads/{branch}");

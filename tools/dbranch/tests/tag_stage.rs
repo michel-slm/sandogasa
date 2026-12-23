@@ -754,3 +754,27 @@ fn a_tag_gbp_names_otherwise_stops_the_stage_naming_both() {
     assert!(out.contains("(#381)"), "{out}");
     assert!(remote_tags(&dir).is_empty());
 }
+
+#[test]
+fn the_tag_stage_says_why_it_fetches_the_remote_again() {
+    let dir = maintained();
+    add_upstream(&dir);
+    // The tag stage alone: its own check, the only one.
+    let (ok, out, _) = update(&dir, &["--stage", "tag", "--dry-run"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains(
+            "Fetch origin before tagging, to check nothing was pushed that debian/unstable \
+             lacks"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("before work starts"), "{out}");
+    // After an upload too: checked before the work, and again.
+    let (_, out, _) = update(&dir, &["--stage", "upload,tag", "--dry-run"]);
+    let before = out
+        .find("Fetch origin, to check it has no commits debian/unstable lacks before work starts")
+        .expect(&out);
+    let again = out.find("Fetch origin before tagging").expect(&out);
+    assert!(before < again, "{out}");
+}

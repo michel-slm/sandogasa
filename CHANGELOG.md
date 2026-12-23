@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### dbranch update says why the tag stage fetches the remote again
+
+`dbranch update --stage upload,tag` narrated the same step twice,
+"Fetch origin, to check main has all it has", which read like a bug
+and like a sentence missing its object. The fetch is done twice on
+purpose: before the work starts, and again right before tagging, for
+anything pushed while the build or upload ran. The two steps now say
+so: "Fetch origin, to check it has no commits main lacks before work
+starts", and "Fetch origin before tagging, to check nothing was pushed
+that main lacks", the second being the only one for `--stage tag`
+alone (Resolves #389).
+
 ### dbranch update goes on after an import an earlier run already did
 
 `dbranch update --stage all`, run after `dbranch update --stage import`
