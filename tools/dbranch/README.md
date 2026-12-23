@@ -751,11 +751,17 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   (nothing to watch). It also polls the pipeline's jobs and prints each
   one as it finishes (`✓ build source (build)`, `✗ … — failed`, with
   GitLab's failure reason). When the pipeline fails and some of its
-  jobs failed on the CI infrastructure rather than in their own script
-  (a GitLab failure reason such as `runner_system_failure`, which a
-  runner that cannot pull its image also reports), `dbranch` lists them
+  jobs failed on the CI infrastructure rather than in what they build
+  or test, `dbranch` lists them
   and offers to retry them (`glab ci retry <job>`, default yes), then
-  goes on watching; each job is retried at most twice. `--yes` retries
+  goes on watching; each job is retried at most twice. Such a job has
+  a GitLab failure reason such as `runner_system_failure` (which a
+  runner that cannot pull its image also reports), or failed in its
+  script at a step that fetches from salsa or a mirror (`gbp pull`,
+  `git fetch`, `apt-get update`), with an error from salsa or the
+  network: a git fetch cut off with a 50x, salsa's busy page, apt unable
+  to reach or resolve a mirror. The watch reads those logs, four at a time,
+  and lists each such job with the line that matched. `--yes` retries
   without asking, and without a terminal the `glab ci retry` commands
   are printed instead. When every failed job failed on the
   infrastructure and nothing is left to retry, it asks whether to carry

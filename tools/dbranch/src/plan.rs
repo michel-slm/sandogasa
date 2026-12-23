@@ -1295,6 +1295,14 @@ pub fn glab_pipeline_jobs_argv(project: &GitLabProject, pipeline_id: i64) -> Vec
     glab_api_argv(project, &endpoint)
 }
 
+/// `glab api projects/<project>/jobs/<id>/trace` — a CI job's log, read
+/// to tell a script that failed on salsa or the network from one that
+/// failed in what it builds or tests ([`infrastructure_log_line`]).
+pub fn glab_job_trace_argv(project: &GitLabProject, job_id: i64) -> Vec<String> {
+    let endpoint = format!("projects/{}/jobs/{job_id}/trace", project.api_id());
+    glab_api_argv(project, &endpoint)
+}
+
 /// `glab ci retry <job-id> -R <project>` — rerun one failed CI job in
 /// its pipeline. GitLab reruns the later-stage jobs it had skipped
 /// along with it.
@@ -1321,6 +1329,11 @@ pub struct JobInfo {
     pub failure_reason: String,
     /// Whether the job may fail without failing the pipeline.
     pub allow_failure: bool,
+    /// For a `script_failure`, the line of its log that puts the
+    /// failure on salsa or the network ([`infrastructure_log_line`]).
+    /// Filled in only when the watch reads the log, before offering a
+    /// retry.
+    pub log_evidence: Option<String>,
 }
 
 /// Whether GitLab's `failure_reason` for a job puts the failure on the
@@ -1339,6 +1352,54 @@ pub fn is_infrastructure_failure(reason: &str) -> bool {
             | "stuck_or_timeout_failure"
             | "unknown_failure"
     )
+}
+
+/// The line of a failed job's log that shows its script failed on
+/// salsa or the network rather than in what it builds or tests, if
+/// there is one: a git fetch cut off with a 50x (salsa-ci's `gbp pull`
+/// on 2026-12-23), salsa's busy page, or apt unable to reach or resolve
+/// a mirror. Only the output of the command the script stopped at is
+/// read, the last `$ …` the log echoes in GitLab's command color before
+/// the after-script, all its lines, and
+/// only when that command fetches ([`is_fetch_command`]): a build or
+/// test that fails offline prints the same errors. The line is
+/// returned without the API's timestamp prefix and colors.
+pub fn infrastructure_log_line(trace: &str) -> Option<String> {
+    let parts: Vec<LogPart> = trace.lines().flat_map(log_parts).collect();
+    let end = parts
+        .iter()
+        .position(|p| {
+            let l = &p.text;
+            (l.starts_with("section_end:") && l.ends_with(":step_script"))
+                || (l.starts_with("section_start:") && l.contains(":after_script"))
+                || l == "Running after_script"
+        })
+        .unwrap_or(parts.len());
+    let start = parts[..end].iter().rposition(|p| p.command_start)?;
+    // The command runs on to the line GitLab closes its color on.
+    let last = (start..end)
+        .find(|&i| parts[i].command_end)
+        .unwrap_or(start);
+    let command: Vec<&str> = parts[start..=last]
+        .iter()
+        .map(|p| p.text.as_str())
+        .collect();
+    if !is_fetch_command(&command.join(" ")) {
+        return None;
+    }
+    parts[last + 1..end]
+        .iter()
+        .map(|p| &p.text)
+        .find(|l| is_infrastructure_log_line(l))
+        .cloned()
+}
+
+/// Whether a job failed on the CI infrastructure: by GitLab's
+/// `failure_reason` ([`is_infrastructure_failure`]), or a
+/// `script_failure` whose log shows salsa or the network failed it.
+pub fn fails_on_infrastructure(job: &JobInfo) -> bool {
+    is_infrastructure_failure(&job.failure_reason)
+        || (job.failure_reason == "script_failure" && job.log_evidence.is_some())
 }
 
 /// Parse the jobs array from `glab api .../jobs`, sorted by id
@@ -1372,6 +1433,7 @@ pub fn parse_jobs(json: &str) -> Vec<JobInfo> {
                     .get("allow_failure")
                     .and_then(|b| b.as_bool())
                     .unwrap_or(false),
+                log_evidence: None,
             })
         })
         .collect();
@@ -1445,6 +1507,156 @@ pub fn host_from_remote_url(url: &str) -> Option<String> {
 /// The gbp-style commit subject for a changelog release commit.
 pub fn changelog_commit_message(version: &str) -> String {
     format!("Update changelog for {version} release")
+}
+
+/// One part of a trace line, as the job page shows it.
+struct LogPart {
+    /// Without ANSI colors, trimmed.
+    text: String,
+    /// Whether GitLab echoes a script command here, in its command
+    /// color (`ESC[32;1m$ …`): output that only looks like one, a test
+    /// printing `$ git fetch`, is not colored so.
+    command_start: bool,
+    /// Whether the command color closes here (`…ESC[0;m`), on the last
+    /// line of a command echoed over several.
+    command_end: bool,
+}
+
+/// A trace line without the trace API's `<timestamp> <stream>` prefix,
+/// split at each carriage return (GitLab puts a section marker and the
+/// text after it on one line, `\r` between them), empty parts left out.
+fn log_parts(line: &str) -> Vec<LogPart> {
+    without_trace_prefix(line)
+        .split('\r')
+        .filter_map(|raw| {
+            let text = without_ansi(raw).trim().to_string();
+            if text.is_empty() {
+                return None;
+            }
+            let mut colored = raw.trim_start();
+            while let Some(rest) = colored.strip_prefix("\u{1b}[0K") {
+                colored = rest;
+            }
+            Some(LogPart {
+                command_start: colored.starts_with("\u{1b}[32;1m$ "),
+                command_end: raw.trim_end().ends_with("\u{1b}[0;m"),
+                text,
+            })
+        })
+        .collect()
+}
+
+/// The text of a trace line's parts ([`log_parts`]).
+#[cfg(test)]
+fn plain_log_lines(line: &str) -> Vec<String> {
+    log_parts(line).into_iter().map(|p| p.text).collect()
+}
+
+/// A trace line without its `2026-12-23T22:29:30.754425Z 01E ` prefix:
+/// a timestamp, then the stream (01, stdout O or stderr E, `+` for a
+/// continued line), which may run into the text.
+fn without_trace_prefix(line: &str) -> &str {
+    let Some((stamp, rest)) = line.split_once(' ') else {
+        return line;
+    };
+    if !(stamp.len() > 20 && stamp.ends_with('Z') && stamp.as_bytes()[10] == b'T') {
+        return line;
+    }
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    match rest[digits..].strip_prefix(['O', 'E']) {
+        Some(text) if digits > 0 => text.strip_prefix('+').unwrap_or(text),
+        _ => rest,
+    }
+}
+
+/// `text` without ANSI escape sequences (ESC `[` parameters, then a
+/// final letter).
+fn without_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Whether a script command, as the log echoes it (`$ gbp pull …`),
+/// only fetches from salsa or a mirror: git, gbp, or apt updating or
+/// installing packages. Every command of a compound one must
+/// (`apt-get update && eatmydata apt-get upgrade -y`), since one that
+/// goes on to build or test prints its errors under the same `$ …`.
+fn is_fetch_command(command: &str) -> bool {
+    let command = command.strip_prefix("$ ").unwrap_or(command);
+    command
+        .split(['&', '|', ';'])
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .all(|c| {
+            let mut words = c.split_whitespace().peekable();
+            while words
+                .next_if(|w| ["eatmydata", "sudo"].contains(w))
+                .is_some()
+            {}
+            let c = words.collect::<Vec<_>>().join(" ");
+            FETCH_COMMANDS.iter().any(|f| c.starts_with(f))
+        })
+}
+
+/// The commands [`is_fetch_command`] takes as fetching, as they begin.
+const FETCH_COMMANDS: [&str; 11] = [
+    "gbp pull",
+    "git fetch",
+    "git clone",
+    "git pull",
+    "apt-get update",
+    "apt-get upgrade",
+    "apt-get install",
+    "apt-get dist-upgrade",
+    "apt update",
+    "apt upgrade",
+    "apt install",
+];
+
+/// Whether one plain log line is salsa or the network failing a job's
+/// script. Each pattern is git's, curl's or apt's message for a server
+/// error or an unreachable host, or salsa's busy page; a test or build
+/// failure prints none of them.
+fn is_infrastructure_log_line(line: &str) -> bool {
+    let l = line.to_lowercase();
+    // git over HTTP: "error: RPC failed; HTTP 504 curl 22 The requested
+    // URL returned error: 504", then "fatal: expected 'packfile'".
+    l.contains("rpc failed; http 5")
+        || l
+            .split("the requested url returned error: ")
+            .skip(1)
+            .any(starts_with_5xx)
+        || l.contains("fatal: expected 'packfile'")
+        || l.contains("the site is busy right now")
+        || l.contains("could not resolve host")
+        || l.contains("temporary failure resolving")
+        // apt: "E: Failed to fetch <url>  503  Service Unavailable". Its
+        // "W:" form is a warning apt carries on after.
+        || (l.starts_with("e: failed to fetch") && l.split_whitespace().any(starts_with_5xx))
+}
+
+/// Whether `s` starts with a three-digit 5xx HTTP status.
+fn starts_with_5xx(s: &str) -> bool {
+    let code: Vec<char> = s.chars().take(4).collect();
+    code.len() >= 3
+        && code[0] == '5'
+        && code[1..3].iter().all(char::is_ascii_digit)
+        && code.get(3).is_none_or(|c| !c.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -2263,6 +2475,226 @@ pub(crate) mod tests {
         ] {
             assert!(!is_infrastructure_failure(r), "{r}");
         }
+    }
+
+    /// The end of salsa job 10906072's log (`build source`, pipeline
+    /// 1246361, 2026-12-23) as the trace API serves it, its artifact
+    /// tokens redacted: `gbp pull` timed out fetching the package from
+    /// salsa.
+    const SALSA_GBP_PULL_504: &str = include_str!("../tests/data/salsa-gbp-pull-504.log");
+
+    #[test]
+    fn a_git_fetch_cut_off_by_salsa_is_found_in_the_log() {
+        assert_eq!(
+            infrastructure_log_line(SALSA_GBP_PULL_504).as_deref(),
+            Some(
+                "gbp:error: Error running git fetch: error: RPC failed; HTTP 504 curl 22 \
+                 The requested URL returned error: 504"
+            )
+        );
+    }
+
+    #[test]
+    fn a_log_line_loses_its_timestamp_stream_and_colors_and_splits_at_markers() {
+        assert_eq!(
+            plain_log_lines(
+                "2026-12-23T22:29:35.760330Z 00O \u{1b}[31;1mERROR: Job failed: exit code 1\u{1b}[0;m"
+            ),
+            ["ERROR: Job failed: exit code 1"]
+        );
+        assert_eq!(
+            plain_log_lines(
+                "2026-12-23T22:29:31.003155Z 00O+\u{1b}[0K\u{1b}[36;1mRunning after_script"
+            ),
+            ["Running after_script"]
+        );
+        assert_eq!(
+            plain_log_lines(
+                "section_start:1:step_2[collapsed=true]\r\u{1b}[0K\u{1b}[32;1m$ if true; then\u{1b}[0;m"
+            ),
+            ["section_start:1:step_2[collapsed=true]", "$ if true; then"]
+        );
+        assert_eq!(plain_log_lines("  no prefix here \r"), ["no prefix here"]);
+    }
+
+    /// A command as GitLab echoes it, in its command color.
+    fn echoed(command: &str) -> String {
+        format!("\u{1b}[32;1m$ {command}\u{1b}[0;m")
+    }
+
+    #[test]
+    fn a_collapsed_command_and_untimestamped_markers_are_found() {
+        // A fetch that passed, then a collapsed build command on its
+        // section marker's line, whose offline test fails.
+        let build = format!(
+            "{}\n\
+             gbp:info: Fetching from default remote for each branch\n\
+             section_start:2:step_9[collapsed=true]\r\u{1b}[0K\u{1b}[32;1m$ if sbuild; then\n\
+             exit 1\n\
+             fi\u{1b}[0;m\n\
+             curl: (6) Could not resolve host: proxy.golang.org\n\
+             section_end:3:step_script\r\u{1b}[0Ksection_start:3:after_script\r\u{1b}[0K\
+             \u{1b}[36;1mRunning after_script\n\
+             {}\n\
+             fatal: expected 'packfile'\n",
+            echoed("gbp pull"),
+            echoed("git fetch origin")
+        );
+        assert_eq!(infrastructure_log_line(&build), None);
+        // No timestamps: the after-script's fetch does not count either.
+        let fetch = format!(
+            "{}\n\
+             error: RPC failed; HTTP 504 curl 22\n\
+             section_end:3:step_script\r\u{1b}[0Ksection_start:3:after_script\r\
+             Running after_script\n\
+             {}\n",
+            echoed("gbp pull"),
+            echoed("du -sh")
+        );
+        assert_eq!(
+            infrastructure_log_line(&fetch).as_deref(),
+            Some("error: RPC failed; HTTP 504 curl 22")
+        );
+    }
+
+    #[test]
+    fn a_multi_line_command_counts_whole_and_its_echo_is_not_output() {
+        // A fetch continued into a build: not only a fetch.
+        let build = "\u{1b}[32;1m$ gbp pull \\\n\
+             && grep -q 'Could not resolve host' log \\\n\
+             && dpkg-buildpackage\u{1b}[0;m\n\
+             dpkg-buildpackage: error: debian/rules build subprocess returned exit status 2\n";
+        assert_eq!(infrastructure_log_line(build), None);
+        // A multi-line fetch: its echoed lines are not its output.
+        let fetch = "\u{1b}[32;1m$ apt-get update \\\n\
+             && apt-get install -y 'could not resolve host'\u{1b}[0;m\n\
+             E: Unable to locate package foo\n";
+        assert_eq!(infrastructure_log_line(fetch), None);
+    }
+
+    #[test]
+    fn output_that_only_looks_like_a_command_is_not_one() {
+        // A test printing a `$ git fetch` while sbuild runs offline.
+        let log = format!(
+            "{}\n\
+             $ git fetch origin\n\
+             fatal: unable to access 'https://x/': Could not resolve host: x\n",
+            echoed("sbuild -d unstable")
+        );
+        assert_eq!(infrastructure_log_line(&log), None);
+    }
+
+    #[test]
+    fn a_command_is_a_fetch_only_when_all_of_it_fetches() {
+        assert!(is_fetch_command(
+            "$ gbp pull --ignore-branch --pristine-tar --track-missing"
+        ));
+        assert!(is_fetch_command(
+            "$ apt-get update && eatmydata apt-get upgrade -y"
+        ));
+        assert!(!is_fetch_command(
+            "$ apt-get install -y foo && ./debian/tests/run"
+        ));
+        assert!(!is_fetch_command("$ sbuild -d unstable"));
+        assert!(!is_fetch_command("$ make check | tee log"));
+    }
+
+    #[test]
+    fn salsa_and_network_failures_match_and_build_failures_do_not() {
+        for line in [
+            "error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502",
+            "fatal: unable to access 'https://salsa.debian.org/x.git/': The requested URL \
+             returned error: 503",
+            "fatal: expected 'packfile'",
+            "The site is busy right now. Please try again in a minute.",
+            "fatal: unable to access 'https://salsa.debian.org/x.git/': Could not resolve host: \
+             salsa.debian.org",
+            "Err:1 http://deb.debian.org/debian sid InRelease  Temporary failure resolving \
+             'deb.debian.org'",
+            "E: Failed to fetch http://deb.debian.org/debian/pool/main/g/gcc/gcc_16.deb  \
+             503  Service Unavailable [IP: 151.101.2.132 80]",
+        ] {
+            assert!(is_infrastructure_log_line(line), "{line}");
+        }
+        for line in [
+            "fatal: unable to access 'https://x/': The requested URL returned error: 404",
+            "E: Failed to fetch http://deb.debian.org/debian/pool/x.deb  404  Not Found",
+            "W: Failed to fetch http://deb.debian.org/debian/dists/sid/InRelease  503  \
+             Service Unavailable",
+            "E: Failed to fetch http://deb.debian.org/debian/pool/x_5001.deb  Hash Sum mismatch",
+            "make: *** [Makefile:12: all] Error 2",
+            "FAIL: test_retries_after_http_503",
+            "dpkg-buildpackage: error: debian/rules binary subprocess returned exit status 2",
+        ] {
+            assert!(!is_infrastructure_log_line(line), "{line}");
+        }
+    }
+
+    /// A log whose script stopped at `command`, which printed `output`.
+    fn log_stopping_at(command: &str, output: &str) -> String {
+        format!(
+            "2026-12-23T22:27:20.462565Z 01O $ apt-get update\n\
+             2026-12-23T22:27:21.000000Z 01E W: Failed to fetch http://x/InRelease  503  \
+             Service Unavailable\n\
+             2026-12-23T22:28:29.784950Z 01O \u{1b}[32;1m$ {command}\u{1b}[0;m\n\
+             2026-12-23T22:29:30.754425Z 01E {output}\n\
+             2026-12-23T22:29:31.001942Z 00O section_end:1798064971:step_script\r\u{1b}[0K\n\
+             2026-12-23T22:29:31.003155Z 00O+\u{1b}[0K\u{1b}[36;1mRunning after_script\n\
+             2026-12-23T22:29:31.223218Z 01O $ git fetch origin\n\
+             2026-12-23T22:29:31.223219Z 01E fatal: expected 'packfile'\n"
+        )
+    }
+
+    #[test]
+    fn only_the_output_of_the_fetch_the_script_stopped_at_counts() {
+        let resolve = "curl: (6) Could not resolve host: proxy.golang.org";
+        // A build or test that fails offline prints the same errors.
+        assert_eq!(
+            infrastructure_log_line(&log_stopping_at("sbuild -d unstable", resolve)),
+            None
+        );
+        // Nor does an apt warning earlier in the log, or the after-script.
+        assert_eq!(
+            infrastructure_log_line(&log_stopping_at("lintian", "E: lintian tag")),
+            None
+        );
+        assert_eq!(
+            infrastructure_log_line(&log_stopping_at("git fetch origin", resolve)).as_deref(),
+            Some(resolve)
+        );
+        // No command echoed at all: nothing to go by.
+        assert_eq!(
+            infrastructure_log_line("fatal: expected 'packfile'\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_script_failure_counts_as_the_infrastructures_only_with_log_evidence() {
+        let mut job = parse_jobs(
+            r#"[{"id": 1, "name": "build", "status": "failed", "failure_reason": "script_failure"}]"#,
+        )
+        .remove(0);
+        assert!(!fails_on_infrastructure(&job));
+        job.log_evidence = Some("fatal: expected 'packfile'".to_string());
+        assert!(fails_on_infrastructure(&job));
+        // Evidence on a job_execution_timeout does not make it retryable.
+        job.failure_reason = "job_execution_timeout".to_string();
+        assert!(!fails_on_infrastructure(&job));
+    }
+
+    #[test]
+    fn glab_job_trace_argv_names_the_job_and_project() {
+        assert_eq!(
+            glab_job_trace_argv(&fork(), 10906072),
+            [
+                "glab",
+                "api",
+                "--hostname",
+                "salsa.debian.org",
+                "projects/michel%2Fpaperwm/jobs/10906072/trace"
+            ]
+        );
     }
 
     #[test]

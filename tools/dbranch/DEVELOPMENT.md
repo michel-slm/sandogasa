@@ -48,13 +48,29 @@ timestamp in the same session.
   projects/:id/pipelines/<id>/jobs`. glab is spawned with stdin on
   `/dev/null` as a backstop against prompts.
 - **A job's `failure_reason` decides whether it is offered for a
-  retry** (#387): only the reasons that name the infrastructure
-  (`plan::is_infrastructure_failure`), never `script_failure` or
-  `job_execution_timeout`, which a package's own build or a hanging test
-  causes. On salsa, a runner that cannot pull its image (the registry
-  answering 503) reports `runner_system_failure`, so the job log need
-  not be read. Jobs are tracked by id, since a retried job gets a new
-  one, and retries are counted by name. Carrying on without CI is a
+  retry, and for a `script_failure` its log does** (#387, #392): the
+  reasons that name the infrastructure (`plan::is_infrastructure_failure`)
+  are offered, `job_execution_timeout` never is, since a hanging test
+  causes it too. On salsa, a runner that cannot pull its image (the
+  registry answering 503) reports `runner_system_failure`. A step of the
+  script that salsa or the network failed (salsa-ci's `gbp pull` cut off
+  with a 504) is a `script_failure`, so before an offer the watch reads
+  each counted script failure's log (`plan::infrastructure_log_line`),
+  at most four requests at once and each job once. Only the output of
+  the command the script stopped at counts, and only when all of that
+  command fetches (`gbp pull`, `git fetch`, `apt-get update`, …): a
+  package's tests run with no network and can print the same errors,
+  and apt goes on after a `W: Failed to fetch`. The command is the last
+  one GitLab echoes in its command color (`ESC[32;1m$ …ESC[0;m`), over
+  all its lines, so a test printing `$ git fetch` is not one, and a log
+  with no such color matches nothing. Each trace line is split at `\r`,
+  where GitLab joins a section marker to the text after it. Each pattern is git's, curl's or apt's message
+  for a server error or an unreachable host, or salsa's busy page,
+  taken from a real log where there is one
+  (`tests/data/salsa-gbp-pull-504.log`, tokens redacted); a log that
+  can't be read leaves the job a script failure. Jobs are tracked by
+  id, since a retried job gets a new one, and retries are counted by
+  name. Carrying on without CI is a
   safety prompt (`confirm_default_no`), offered only when every
   counted failure is the infrastructure's.
 - **When the GitLab API fails with a temporary error, the watch waits

@@ -4328,7 +4328,7 @@ fn watch_pipeline(
         }
         // Report each job as it finishes (best-effort; the pipeline
         // poll above is the source of truth for pass/fail).
-        let jobs = report_finished_jobs(ui, repo, project, p.id, &mut reported_jobs);
+        let mut jobs = report_finished_jobs(ui, repo, project, p.id, &mut reported_jobs);
         // Retries agreed to but refused by the API go out once the
         // back-off has passed and the pipeline has finished, so a busy
         // server is not sent more while it still runs other jobs.
@@ -4353,6 +4353,9 @@ fn watch_pipeline(
             // retried jobs have not shown up in the pipeline yet.
         } else {
             if p.status == "failed" {
+                if let Some(jobs) = jobs.as_mut() {
+                    read_failure_logs(ui, repo, project, p.id, jobs, &mut state.evidence);
+                }
                 match &jobs {
                     None if state.api_failures + 1 < MAX_POLL_FAILURES => {
                         state.api_failures += 1;
@@ -4477,13 +4480,72 @@ fn one_line(error: &str) -> String {
         .join("; ")
 }
 
-/// Jobs one per line, sorted by name, each with its failure reason.
+/// Jobs one per line, sorted by name, each with its failure reason and
+/// the log line that put a script failure on salsa or the network.
 fn job_list(jobs: &[&plan::JobInfo]) -> String {
     let mut jobs = jobs.to_vec();
     jobs.sort_by_key(|j| j.name.to_lowercase());
     jobs.iter()
-        .map(|j| format!("  {} ({})\n", j.name, j.failure_reason))
+        .map(|j| match &j.log_evidence {
+            Some(line) => format!("  {} ({}: {line})\n", j.name, j.failure_reason),
+            None => format!("  {} ({})\n", j.name, j.failure_reason),
+        })
         .collect()
+}
+
+/// How many job logs [`read_failure_logs`] reads at once.
+const LOG_READS: usize = 4;
+
+/// Read the logs of the counted jobs that failed in their scripts, at
+/// most [`LOG_READS`] at once, and mark those whose log shows salsa or
+/// the network failed them ([`plan::infrastructure_log_line`]). Each
+/// job's log is read once (`evidence`); one that can't be read is left
+/// as the script's failure, and tried again at the next offer.
+fn read_failure_logs(
+    ui: &Ui,
+    repo: &Path,
+    project: &GitLabProject,
+    pipeline_id: i64,
+    jobs: &mut [plan::JobInfo],
+    evidence: &mut HashMap<i64, Option<String>>,
+) {
+    let unread: Vec<i64> = counted_failures(jobs)
+        .filter(|j| j.failure_reason == "script_failure" && !evidence.contains_key(&j.id))
+        .map(|j| j.id)
+        .collect();
+    if !unread.is_empty() {
+        eprintln!(
+            "pipeline {pipeline_id}: reading the logs of {} job(s) that failed in their \
+             scripts, for a failure on salsa or the network",
+            unread.len()
+        );
+    }
+    for ids in unread.chunks(LOG_READS) {
+        let logs: Vec<(i64, Option<String>)> = std::thread::scope(|s| {
+            let reads: Vec<_> = ids
+                .iter()
+                .map(|&id| {
+                    s.spawn(move || {
+                        let argv = plan::glab_job_trace_argv(project, id);
+                        let log = match ui.run_query(&argv, repo) {
+                            Ok((0, out, _)) => Some(out),
+                            _ => None,
+                        };
+                        (id, log)
+                    })
+                })
+                .collect();
+            reads.into_iter().filter_map(|r| r.join().ok()).collect()
+        });
+        for (id, log) in logs {
+            if let Some(log) = log {
+                evidence.insert(id, plan::infrastructure_log_line(&log));
+            }
+        }
+    }
+    for job in jobs.iter_mut() {
+        job.log_evidence = evidence.get(&job.id).cloned().flatten();
+    }
 }
 
 /// The failed jobs that count toward the pipeline's result.
@@ -4496,7 +4558,7 @@ fn counted_failures(jobs: &[plan::JobInfo]) -> impl Iterator<Item = &plan::JobIn
 /// infrastructure.
 fn infrastructure_only(jobs: &[plan::JobInfo]) -> bool {
     let mut failed = counted_failures(jobs).peekable();
-    failed.peek().is_some() && failed.all(|j| plan::is_infrastructure_failure(&j.failure_reason))
+    failed.peek().is_some() && failed.all(plan::fails_on_infrastructure)
 }
 
 /// The failed jobs of a pipeline worth running again: those that
@@ -4509,7 +4571,7 @@ fn retryable_jobs<'a>(
 ) -> Vec<&'a plan::JobInfo> {
     let mut retry: Vec<&plan::JobInfo> = counted_failures(jobs)
         .filter(|job| {
-            plan::is_infrastructure_failure(&job.failure_reason)
+            plan::fails_on_infrastructure(job)
                 && retries.get(&job.name).copied().unwrap_or(0) < MAX_JOB_RETRIES
         })
         .collect();
@@ -4550,6 +4612,9 @@ struct RetryState {
     /// Requests the API failed in a row: a jobs query, or a round of
     /// retries none of which got through.
     api_failures: u32,
+    /// What each script failure's log showed, by job id
+    /// ([`read_failure_logs`]), so a log is read once.
+    evidence: HashMap<i64, Option<String>>,
 }
 
 impl Default for RetryState {
@@ -4560,6 +4625,7 @@ impl Default for RetryState {
             unsent: Vec::new(),
             unsent_at: Instant::now(),
             api_failures: 0,
+            evidence: HashMap::new(),
         }
     }
 }
@@ -4724,7 +4790,7 @@ fn retry_infrastructure_failures(
     }
     eprintln!(
         "pipeline {pipeline_id}: these jobs failed on the CI infrastructure, \
-         not in their own scripts:"
+         not in what they build or test:"
     );
     eprint!("{}", job_list(&retry));
     let others: Vec<&plan::JobInfo> = counted_failures(jobs)
@@ -6340,6 +6406,7 @@ mod tests {
             status: status.to_string(),
             failure_reason: String::new(),
             allow_failure: false,
+            log_evidence: None,
         };
         assert_eq!(format_job_line(&job("success")), "  ✓ build source (build)");
         assert_eq!(
@@ -7936,5 +8003,27 @@ E: damo: an-error\n";
             .map(|j| j.name.as_str())
             .collect();
         assert_eq!(names, ["blhc"]);
+    }
+
+    #[test]
+    fn a_script_failure_salsa_caused_is_retryable_and_listed_with_its_log_line() {
+        let mut jobs = plan::parse_jobs(
+            r#"[
+            {"id": 1, "name": "build", "status": "failed", "failure_reason": "script_failure"},
+            {"id": 2, "name": "build source", "status": "failed",
+             "failure_reason": "script_failure"}
+        ]"#,
+        );
+        jobs[1].log_evidence = Some("fatal: expected 'packfile'".to_string());
+        let retry = retryable_jobs(&jobs, &HashMap::new());
+        assert_eq!(retry.len(), 1);
+        assert_eq!(
+            job_list(&retry),
+            "  build source (script_failure: fatal: expected 'packfile')\n"
+        );
+        // build failed in its own script, so CI did check something.
+        assert!(!infrastructure_only(&jobs));
+        jobs[0].log_evidence = Some("fatal: expected 'packfile'".to_string());
+        assert!(infrastructure_only(&jobs));
     }
 }

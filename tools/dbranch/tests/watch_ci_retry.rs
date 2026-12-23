@@ -30,9 +30,24 @@ const JOBS_PASSED: &str = r#"[
      "failure_reason": null, "allow_failure": false}
 ]"#;
 
+/// The jobs of distribution-gpg-keys' pipeline 1246361 (2026-12-23),
+/// with `script-failure` set: both build jobs failed in their scripts,
+/// `build source` because salsa cut off its `gbp pull`, `build` here
+/// because of the build itself.
+const JOBS_SCRIPT: &str = r#"[
+    {"id": 10906072, "name": "build source", "stage": "build", "status": "failed",
+     "failure_reason": "script_failure", "allow_failure": false},
+    {"id": 10906070, "name": "build", "stage": "build", "status": "failed",
+     "failure_reason": "script_failure", "allow_failure": false},
+    {"id": 10906074, "name": "test-build-any", "stage": "test", "status": "success",
+     "failure_reason": null, "allow_failure": false}
+]"#;
+
 /// A stub `glab`: `auth status` passes; `ci list` fails once if
 /// `state/list-fail` exists (removing it), then serves the pipeline;
-/// `api …/jobs` serves its jobs; `ci retry` is recorded in
+/// `api …/jobs` serves its jobs (`JOBS_SCRIPT` if `state/script-failure`
+/// exists) and `api …/trace` a job's log, salsa's 504 for 10906072 and
+/// a build error for any other; `ci retry` is recorded in
 /// `state/calls` and, unless `state/retry-fail` exists (removed, and
 /// answered with salsa's 503), marks the pipeline retried.
 fn stubs(state: &Path) -> tempfile::TempDir {
@@ -43,6 +58,12 @@ fn stubs(state: &Path) -> tempfile::TempDir {
     write("passed.json", PASSED);
     write("jobs-failed.json", JOBS_FAILED);
     write("jobs-passed.json", JOBS_PASSED);
+    write("jobs-script.json", JOBS_SCRIPT);
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/salsa-gbp-pull-504.log"),
+        state.join("trace-504.log"),
+    )
+    .unwrap();
     let glab = format!(
         "#!/bin/sh\n\
          case \"$*\" in\n\
@@ -52,7 +73,10 @@ fn stubs(state: &Path) -> tempfile::TempDir {
            if [ -e {s}/list-fail ]; then rm {s}/list-fail; \
          echo 'glab: HTTP 503' >&2; exit 1; fi\n\
            if [ -e {s}/retried ]; then cat {s}/passed.json; else cat {s}/failed.json; fi ;;\n\
+         'api '*/10906072/trace) cat {s}/trace-504.log ;;\n\
+         'api '*/trace) echo 'make: *** [Makefile:12: all] Error 2' ;;\n\
          'api '*jobs*) if [ -e {s}/retried ]; then cat {s}/jobs-passed.json; \
+         elif [ -e {s}/script-failure ]; then cat {s}/jobs-script.json; \
          else cat {s}/jobs-failed.json; fi ;;\n\
          'ci retry'*) echo \"glab $*\" >> {s}/calls; if [ -e {s}/retry-fail ]; then \
          rm {s}/retry-fail; printf 'ERROR\\n\\n  POST https://salsa.debian.org/api/v4/\
@@ -158,7 +182,7 @@ fn without_a_terminal_a_runner_failure_is_named_with_its_retry_command() {
     );
     assert!(
         out.contains(
-            "these jobs failed on the CI infrastructure, not in their own scripts:\n  \
+            "these jobs failed on the CI infrastructure, not in what they build or test:\n  \
              lintian (runner_system_failure)\n"
         ),
         "{out}"
@@ -224,4 +248,44 @@ fn an_error_that_is_not_temporary_ends_the_watch_at_once() {
     assert!(!ok, "{out}");
     assert!(out.contains("failed: glab: HTTP 401 Unauthorized"), "{out}");
     assert!(!out.contains("polling again"), "{out}");
+}
+
+#[test]
+fn with_yes_a_script_that_salsa_failed_is_retried_and_a_build_failure_is_not() {
+    let (ok, out, calls) = watch_with(&["--yes"], &["script-failure"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains(
+            "pipeline 1246279: reading the logs of 2 job(s) that failed in their scripts, \
+             for a failure on salsa or the network"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "these jobs failed on the CI infrastructure, not in what they build or test:\n  \
+             build source (script_failure: gbp:error: Error running git fetch: error: RPC \
+             failed; HTTP 504 curl 22 The requested URL returned error: 504)\n"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("  build (script_failure)\n"), "{out}");
+    assert_eq!(
+        calls,
+        "glab ci retry 10906072 -R git@salsa.debian.org:michel/archlinux-keyring.git\n"
+    );
+}
+
+#[test]
+fn without_a_terminal_a_script_that_salsa_failed_is_named_with_its_retry_command() {
+    let (ok, out, calls) = watch_with(&[], &["script-failure"]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains(
+            "$ glab ci retry 10906072 -R 'git@salsa.debian.org:michel/archlinux-keyring.git'"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("glab ci retry 10906070"), "{out}");
+    assert_eq!(calls, "");
 }

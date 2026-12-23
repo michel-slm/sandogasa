@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### dbranch offers to retry a CI job whose script salsa or the network failed
+
+`dbranch`'s CI watch offered a retry only for jobs GitLab reported as
+failing on its runners, so a job whose script failed because salsa
+did was left failed. On distribution-gpg-keys 1.125 (2026-12-23), all
+four build jobs of pipeline 1246361 failed as `script_failure` when
+salsa-ci's `gbp pull` got "error: RPC failed; HTTP 504" fetching the
+package, and had to be retried from the web UI. Now, before offering
+retries, the watch reads each such job's log, and offers the job when
+the script stopped at a step that fetches from salsa or a mirror
+(`gbp pull`, `git fetch`, `apt-get update`) with an error that is
+salsa's or the network's: a git fetch
+cut off with a 50x, salsa's busy page, apt unable to reach or resolve a
+mirror. The job is listed with the line that matched; a build or test
+failure is still left alone. The offer's heading now reads "failed on
+the CI infrastructure, not in what they build or test" (Resolves #392).
+
 ### dbranch update fetches upstream's tags before an import gbp.conf links to them
 
 `dbranch update` on a package whose gbp.conf links each import to

@@ -1,0 +1,34 @@
+2026-12-23T22:28:29.782927Z 01O section_end:1798064909781520384:section_script_step_32[0K
+2026-12-23T22:28:29.782932Z 01O [32;1m$ chown -R salsa-ci ~salsa-ci/.config/sbuild/[0;m
+2026-12-23T22:28:29.783807Z 01O [32;1m$ chown -R 'salsa-ci:' ${WORKING_DIR}[0;m
+2026-12-23T22:28:29.784950Z 01O [32;1m$ gbp pull --ignore-branch --pristine-tar --track-missing[0;m
+2026-12-23T22:28:29.860016Z 01O gbp:info: Fetching from default remote for each branch
+2026-12-23T22:28:29.866273Z 01O gbp:info: Found detached head at 'da57af40ad18630d5080538eb7314248affa196b'
+2026-12-23T22:29:30.754425Z 01E gbp:error: Error running git fetch: error: RPC failed; HTTP 504 curl 22 The requested URL returned error: 504
+2026-12-23T22:29:30.754484Z 01E fatal: expected 'packfile'
+2026-12-23T22:29:31.001942Z 00O section_end:1798064971:step_script[0K
+2026-12-23T22:29:31.003140Z 00O+section_start:1798064971:after_script[0K
+2026-12-23T22:29:31.003155Z 00O+[0K[36;1mRunning after_script[0;m[0;m
+2026-12-23T22:29:31.223158Z 01O [32;1mRunning after script...[0;m
+2026-12-23T22:29:31.223218Z 01O [32;1m$ cd ${WORKING_DIR}[0;m
+2026-12-23T22:29:31.223219Z 01O [32;1m$ du -sh[0;m
+2026-12-23T22:29:31.224091Z 01O 4.0K	.
+2026-12-23T22:29:31.225783Z 01O section_start:1798064971224560128:section_after_script_step_2[hide_duration=true,collapsed=true][0K[32;1m$ if [ "$(du -s | cut -f1)" -gt ${SALSA_CI_MAX_ARTIFACTS_SIZE} ]
+2026-12-23T22:29:31.225791Z 01O then
+2026-12-23T22:29:31.225793Z 01O   echo -e "[91m WARNING: job artifacts exceed the size limit of $(( ${SALSA_CI_MAX_ARTIFACTS_SIZE} / 1024 ))MiB which may prevent the job to succeed.[39m"
+2026-12-23T22:29:31.225796Z 01O fi[0;m
+2026-12-23T22:29:31.227483Z 01O section_end:1798064971226262272:section_after_script_step_2[0K
+2026-12-23T22:29:31.405997Z 00O section_end:1798064971:after_script[0K
+2026-12-23T22:29:31.408314Z 00O+section_start:1798064971:upload_artifacts_on_failure[0K
+2026-12-23T22:29:31.408332Z 00O+[0K[36;1mUploading artifacts for failed job[0;m[0;m
+2026-12-23T22:29:31.653117Z 01O [32;1mUploading artifacts...[0;m
+2026-12-23T22:29:31.705645Z 01E /builds/pkg-rpm-team/distribution-gpg-keys/debian/output/: found 1 matching artifact files and directories[0;m 
+2026-12-23T22:29:33.776378Z 01E Uploading artifacts as "archive" to coordinator... 201 Created[0;m  correlation_id[0;m=01MAJGC7ZA4PS04PJSFHGDJBXN id[0;m=10906072 status[0;m=201 token[0;m=REDACTED
+2026-12-23T22:29:33.825109Z 01O [32;1mUploading artifacts...[0;m
+2026-12-23T22:29:33.873031Z 01E salsa.env: found 1 matching artifact files and directories[0;m 
+2026-12-23T22:29:34.986075Z 01E Uploading artifacts as "dotenv" to coordinator... 201 Created[0;m  correlation_id[0;m=01MAJGCA3B63E585XCTFZT4K27 id[0;m=10906072 status[0;m=201 token[0;m=REDACTED
+2026-12-23T22:29:35.164780Z 00O section_end:1798064975:upload_artifacts_on_failure[0K
+2026-12-23T22:29:35.165597Z 00O+section_start:1798064975:cleanup_file_variables[0K
+2026-12-23T22:29:35.165623Z 00O+[0K[36;1mCleaning up project directory and file based variables[0;m[0;m
+2026-12-23T22:29:35.576680Z 00O section_end:1798064975:cleanup_file_variables[0K
+2026-12-23T22:29:35.760330Z 00O [31;1mERROR: Job failed: exit code 1[0;m
