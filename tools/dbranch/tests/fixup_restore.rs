@@ -171,12 +171,18 @@ fn stubs(state: &Path) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let calls = state.join("calls");
     let calls = calls.display();
+    // With `up-to-date`, `gbp import-orig` answers as gbp does when
+    // uscan finds nothing newer.
+    let up_to_date = state.join("up-to-date");
+    let up_to_date = up_to_date.display();
     for name in ["gbp", "pristine-tar", "uscan"] {
         sandogasa_config::test_support::install_stand_in(
             &dir.path().join(name),
             &format!(
                 "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n\
-                 echo \"{name} $* [$GIT_AUTHOR_DATE]\" >> {calls}\n"
+                 echo \"{name} $* [$GIT_AUTHOR_DATE]\" >> {calls}\n\
+                 if [ \"$1\" = import-orig ] && [ -e {up_to_date} ]; then \
+                 echo 'gbp:info: package is up to date, nothing to do.'; exit 4; fi\n"
             ),
         );
     }
@@ -843,4 +849,59 @@ fn fixup_fetches_upstream_tags_before_importing_the_last_tarball() {
     let import = out.find("gbp import-orig --no-merge").expect(&out);
     assert!(fetch < import, "{out}");
     assert!(calls.contains("gbp import-orig --no-merge"), "{calls}");
+}
+
+#[test]
+fn an_update_after_an_import_done_earlier_goes_on_without_another_entry() {
+    // `--stage import` imported 1.0 and wrote 1.0-1, not yet released.
+    let dir = complete_import();
+    std::fs::write(dir.path().join("up-to-date"), "").unwrap();
+    let (ok, out, calls) = update(&dir, &[]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains(
+            "note: 1.0 was imported already (upstream/1.0), and debian/changelog's 1.0-1 is \
+             not released yet (no debian/1.0-1): keeping that import and its changelog \
+             entry, and going on"
+        ),
+        "{out}"
+    );
+    assert!(!calls.contains("gbp dch"), "{calls}");
+}
+
+#[test]
+fn an_update_with_nothing_newer_than_a_release_stops() {
+    let dir = complete_import();
+    std::fs::write(dir.path().join("up-to-date"), "").unwrap();
+    git(&dir.path().join("pkg"), &["tag", "debian/1.0-1"]);
+    let (ok, out, calls) = update(&dir, &[]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains(
+            "uscan finds no upstream release newer than 1.0, and 1.0-1 is already released \
+             (debian/1.0-1): there is nothing to update"
+        ),
+        "{out}"
+    );
+    assert!(!calls.contains("gbp dch"), "{calls}");
+}
+
+#[test]
+fn an_update_of_a_native_version_with_nothing_newer_stops() {
+    let dir = complete_import();
+    std::fs::write(dir.path().join("up-to-date"), "").unwrap();
+    let p = &dir.path().join("pkg");
+    let changelog = std::fs::read_to_string(p.join("debian/changelog")).unwrap();
+    std::fs::write(
+        p.join("debian/changelog"),
+        changelog.replacen("damo (1.0-1)", "damo (1.0)", 1),
+    )
+    .unwrap();
+    git(p, &["commit", "-qam", "native"]);
+    let (ok, out, _) = update(&dir, &[]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("uscan finds no upstream release newer than 1.0: there is nothing to update"),
+        "{out}"
+    );
 }

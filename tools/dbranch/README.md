@@ -407,6 +407,15 @@ naming `dbranch fixup`; declined, the import goes on with a warning.
 The tag stage then pushes the restored branches with the new release,
 and prints the `git push <remote> tag <tag>` the restored tag needs.
 
+When uscan finds nothing newer than the top changelog version (`gbp
+import-orig` exits with status 4), the import stage checks the tags.
+If that version's upstream tag exists and its Debian tag doesn't, an
+earlier run (`--stage import`, say) already imported it and wrote its
+changelog entry, so the stage says so and the run goes on to the next
+stage without another entry. If the Debian tag exists too, that
+version is released and there is nothing to update, so the run stops
+and says so.
+
 When gbp.conf links each import to upstream's git tag
 (`upstream-vcs-tag`, in `[import-orig]` or `[DEFAULT]`), the import
 stage first fetches the tags of every remote but the packaging one

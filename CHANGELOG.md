@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### dbranch update goes on after an import an earlier run already did
+
+`dbranch update --stage all`, run after `dbranch update --stage import`
+had already imported the new upstream, failed at the import instead of
+going on to the later stages. On archlinux-keyring (2026-12-23), after
+`--stage import` had imported 0~20261204 and written `0~20261204-1`,
+`gbp import-orig` reported "package is up to date, nothing to do" and
+`dbranch` stopped with "exited with status 4". uscan compares against
+the top changelog version, which the earlier run had already moved.
+Now the import stage checks the tags when uscan finds nothing newer:
+with that version's upstream tag and no Debian tag yet, it says the
+import was done already and goes on to the next stage without writing
+another changelog entry; with a Debian tag, it stops, saying there is
+nothing to update (Resolves #386).
+
 ### dbranch offers to retry a CI job whose script salsa or the network failed
 
 `dbranch`'s CI watch offered a retry only for jobs GitLab reported as

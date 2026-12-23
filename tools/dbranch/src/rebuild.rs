@@ -1015,7 +1015,9 @@ fn import_stage(
     fetch_upstream_vcs_tags(ui, repo, branch, remote)?;
     restore_upstream(ui, repo, branch, remote, RestoreFor::Update { assume_yes })?;
     ui.step(&format!("Import the new upstream release onto {branch}"));
-    import_orig(ui, repo)?;
+    if import_orig(ui, repo)? == Import::Earlier {
+        return Ok(());
+    }
     ui.step("Generate the new-version changelog entry");
     ui.run_required(&plan::gbp_dch_release_argv(urgency), repo)
 }
@@ -1091,7 +1093,7 @@ fn fetch_upstream_vcs_tags(
 /// bad `gbp dch` that got reverted), gbp refuses to re-import. Rather
 /// than dead-end, treat that one refusal as success and let the run fall
 /// through to the changelog step. Any other failure still propagates.
-fn import_orig(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn import_orig(ui: &Ui, repo: &Path) -> Result<Import, Box<dyn std::error::Error>> {
     let argv = plan::gbp_import_orig_argv();
     let (code, output) = ui.run_capture(&argv, repo)?;
     if code == 0 {
@@ -1100,7 +1102,7 @@ fn import_orig(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if !ui.quiet {
             print!("{output}");
         }
-        return Ok(());
+        return Ok(Import::Done);
     }
     // A real failure: always surface what gbp said before deciding.
     print!("{output}");
@@ -1109,12 +1111,70 @@ fn import_orig(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Error>> {
             "note: upstream already imported — keeping the existing \
              import and regenerating the changelog"
         );
-        return Ok(());
+        return Ok(Import::Done);
+    }
+    if code == plan::GBP_USCAN_UP_TO_DATE {
+        return imported_earlier(repo);
     }
     Err(Box::new(StageFailure {
         command: argv.join(" "),
         code,
     }))
+}
+
+/// What [`import_orig`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Import {
+    /// The new upstream is imported (now, or by an earlier run that
+    /// stopped before the changelog): write its changelog entry.
+    Done,
+    /// An earlier run imported it and wrote its changelog entry too, so
+    /// uscan found nothing newer: go on to the next stage.
+    Earlier,
+}
+
+/// When uscan finds nothing newer than the top changelog version, tell
+/// an import already done from a package with nothing new by the tags
+/// (#386): that version's upstream tag with no Debian tag yet is an
+/// import an earlier run (`--stage import`, say) made and nothing has
+/// released, so the run goes on; a Debian tag means it is released and
+/// there is nothing to update.
+fn imported_earlier(repo: &Path) -> Result<Import, Box<dyn std::error::Error>> {
+    let (_, version) = top_package_version(repo)?;
+    let cfg = gbpconf::read_repo(repo).or(gbpconf::read_home());
+    let upstream_version = plan::upstream_version(&version);
+    let upstream_tag = gbpconf::version_to_tag(cfg.upstream_tag_format(), upstream_version);
+    let debian_tag = gbpconf::version_to_tag(cfg.debian_tag_format(), &version);
+    let tagged = |tag: &str| git::rev_parse(repo, &format!("refs/tags/{tag}")).is_some();
+    if !version.contains('-') {
+        // Native: there is no upstream import to have done.
+        return Err(format!(
+            "uscan finds no upstream release newer than {version}: there is nothing to update"
+        )
+        .into());
+    }
+    if tagged(&debian_tag) {
+        return Err(format!(
+            "uscan finds no upstream release newer than {upstream_version}, and {version} \
+             is already released ({debian_tag}): there is nothing to update"
+        )
+        .into());
+    }
+    if tagged(&upstream_tag) {
+        eprintln!(
+            "note: {upstream_version} was imported already ({upstream_tag}), and \
+             debian/changelog's {version} is not released yet (no {debian_tag}): keeping \
+             that import and its changelog entry, and going on"
+        );
+        return Ok(Import::Earlier);
+    }
+    // Reached when the restore before the import was declined.
+    Err(format!(
+        "uscan finds no upstream release newer than debian/changelog's {version}, but \
+         {upstream_tag} does not exist to show it was imported; restore that import \
+         (dbranch fixup), then rerun"
+    )
+    .into())
 }
 
 /// Check out `branch` unless it's already current (a no-op checkout

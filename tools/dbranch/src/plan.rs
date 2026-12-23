@@ -277,6 +277,12 @@ pub fn gbp_import_orig_argv() -> Vec<String> {
     ])
 }
 
+/// The exit status `gbp import-orig --uscan` stops with when uscan
+/// finds nothing newer than the top changelog version, printing
+/// "package is up to date, nothing to do" (`ExitCodes.uscan_up_to_date`,
+/// gbp 0.9.43, used by import-orig only).
+pub const GBP_USCAN_UP_TO_DATE: i32 = 4;
+
 /// Whether `gbp import-orig` failed only because the upstream is already
 /// present — gbp aborts with `Upstream tag '<tag>' already exists` when
 /// the version's tag is in the repo. Matching this (case-insensitive)

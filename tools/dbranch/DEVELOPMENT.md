@@ -258,6 +258,15 @@ timestamp in the same session.
     stage pushes only the new release's tags, so the restored one is
     printed as a `git push` rather than added to that push, which
     stays what a release consists of.
+- **"Up to date" from uscan is told apart by the tags** (#386).
+  `gbp import-orig --uscan` exits with `ExitCodes.uscan_up_to_date`
+  (4, gbp 0.9.43, import-orig only) when uscan finds nothing newer than
+  the top changelog version, which an earlier `--stage import` run has
+  already moved to the new upstream. That version's upstream tag with
+  no Debian tag is that earlier import, so the stage goes on without
+  `gbp dch`, which would add a second entry; a Debian tag means there
+  is nothing to update. The exit status, not gbp's log line, is what is
+  matched.
 - **An import linked to upstream's git tags fetches them first**
   (#390). With gbp.conf's `upstream-vcs-tag`, `gbp import-orig` fails
   after the download when the new version's tag isn't local. The tag's
