@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### dbranch reads gbp's settings from every file and section gbp does
+
+With `upstream-tag = v%(version)s` in `.git/gbp.conf`, or in the
+`[push]` section of `debian/gbp.conf`, `dbranch update --stage tag`
+looked for `upstream/1.0`, warned that it was missing, and pushed the
+release without its upstream tag or branch, while `gbp push` would have
+found `v1.0`. A `debian-tag` set in `[tag]` likewise stopped the stage
+right after `gbp tag` had made the tag. `dbranch` read only the
+`[DEFAULT]` section of `debian/gbp.conf` and `~/.gbp.conf`.
+
+It now reads the files gbp reads, in gbp's order
+(`/etc/git-buildpackage/gbp.conf`, `~/.gbp.conf`, `.gbp.conf`,
+`debian/gbp.conf` and `.git/gbp.conf`, or those `GBP_CONF_FILES`
+names), and lets the section of the gbp command it stands in for
+override `[DEFAULT]`. An `upstream-tag` or `upstream-branch` set to
+nothing for `gbp push` is left out of the push. As in gbp, quotes
+around a value are now part of it; `dbranch` used to drop them
+(Fixes #381).
+
 ### dbranch prints how to cancel or reschedule an NMU in DELAYED
 
 After uploading a non-maintainer upload to the DELAYED queue,

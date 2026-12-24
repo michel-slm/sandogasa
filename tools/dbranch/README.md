@@ -939,8 +939,11 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
     left out, with a warning; packaged from upstream's git, a missing
     upstream branch is left out without one.
   - A `gbp tag` that makes a tag of another name than the one `dbranch`
-    derives from gbp.conf's `[DEFAULT]` `debian-tag` stops the stage
-    before the push.
+    derives from gbp.conf's `debian-tag` stops the stage before the
+    push.
+  - The names come from the settings gbp itself would use, from every
+    config file it reads: the Debian tag's as for `gbp tag`, the
+    upstream tag's and the branches' as for `gbp push`.
   - An NMU is tagged, but its push is printed rather than run, since
     the remote is the maintainer's repository; it needs no packaging
     remote.

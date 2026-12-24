@@ -77,7 +77,7 @@ fn stubs(state: &Path) -> tempfile::TempDir {
                 "[ \"$1\" = --version ] && exit 0\n\
                  echo \"gbp $*\" >> {calls}\n\
                  name=debian/1.0-1\n\
-                 [ -e {state}/tag-name ] && name=$(cat {state}/tag-name)\n\
+                 [ -e {state}/tag-name ] && read -r name < {state}/tag-name\n\
                  [ \"$1\" = tag ] && git tag \"$name\"\n\
                  exit 0"
             ),
@@ -123,6 +123,7 @@ fn update(dir: &tempfile::TempDir, args: &[&str]) -> (bool, String, String) {
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path())
         .env("NO_COLOR", "1")
+        .env_remove("GBP_CONF_FILES")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -747,11 +748,12 @@ fn packaged_from_upstreams_git_a_missing_upstream_branch_is_no_warning() {
 fn a_tag_gbp_names_otherwise_stops_the_stage_naming_both() {
     let dir = maintained();
     add_upstream(&dir);
-    std::fs::write(dir.path().join("tag-name"), "ubuntu/1.0-1").unwrap();
+    std::fs::write(dir.path().join("tag-name"), "ubuntu/1.0-1\n").unwrap();
     let (ok, out, _) = update(&dir, &["--stage", "tag"]);
     assert!(!ok, "{out}");
     assert!(out.contains("gbp tag did not make debian/1.0-1"), "{out}");
-    assert!(out.contains("(#381)"), "{out}");
+    assert!(out.contains("gbp config tag.debian-tag"), "{out}");
+    assert!(!out.contains("fatal"), "{out}");
     assert!(remote_tags(&dir).is_empty());
 }
 
@@ -777,4 +779,89 @@ fn the_tag_stage_says_why_it_fetches_the_remote_again() {
         .expect(&out);
     let again = out.find("Fetch origin before tagging").expect(&out);
     assert!(before < again, "{out}");
+}
+
+#[test]
+fn tags_are_named_as_gbp_names_them_for_each_command() {
+    // Upstream's tag from [push], the Debian tag from [tag], over the
+    // [DEFAULT]s, and from .git/gbp.conf, which no commit carries.
+    let dir = maintained();
+    let p = &dir.path().join("pkg");
+    git(p, &["branch", "upstream"]);
+    git(p, &["tag", "v1.0"]);
+    std::fs::write(
+        p.join(".git/gbp.conf"),
+        "[DEFAULT]\nupstream-tag = wrong/%(version)s\ndebian-tag = wrong/%(version)s\n\
+         [push]\nupstream-tag = v%(version)s\ndebian-tag = wrong/%(version)s\n\
+         [tag]\ndebian-tag = release/%(version)s\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("tag-name"), "release/1.0-1\n").unwrap();
+    let (ok, out, calls) = update(&dir, &["--stage", "tag"]);
+    assert!(ok, "{out}");
+    assert!(!out.contains("warning"), "{out}");
+    assert_eq!(calls.trim(), "gbp tag", "{out}");
+    assert!(remote_ref(&dir, "release/1.0-1").is_some(), "{out}");
+    assert!(remote_ref(&dir, "v1.0").is_some(), "{out}");
+    assert!(remote_ref(&dir, "refs/heads/upstream").is_some(), "{out}");
+    // A rerun sees the tag on HEAD, and doesn't call gbp tag again.
+    let (ok, out, calls) = update(&dir, &["--stage", "tag"]);
+    assert!(ok, "{out}");
+    assert_eq!(calls.trim(), "gbp tag", "{out}");
+}
+
+#[test]
+fn an_upstream_tag_and_branch_set_to_nothing_are_not_pushed() {
+    let dir = maintained();
+    add_upstream(&dir);
+    std::fs::write(
+        dir.path().join("pkg/.git/gbp.conf"),
+        "[push]\nupstream-tag =\nupstream-branch =\n",
+    )
+    .unwrap();
+    let (ok, out, _) = update(&dir, &["--stage", "tag"]);
+    assert!(ok, "{out}");
+    assert!(!out.contains("warning"), "{out}");
+    assert_eq!(remote_tags(&dir).trim(), "debian/1.0-1", "{out}");
+    assert!(remote_ref(&dir, "refs/heads/upstream").is_none(), "{out}");
+}
+
+#[test]
+fn an_upstream_branch_with_no_tag_to_stop_at_is_pushed_whole() {
+    let dir = maintained();
+    git(&dir.path().join("pkg"), &["branch", "upstream"]);
+    std::fs::write(
+        dir.path().join("pkg/.git/gbp.conf"),
+        "[push]\nupstream-tag =\n",
+    )
+    .unwrap();
+    let (ok, out, _) = update(&dir, &["--stage", "tag"]);
+    assert!(ok, "{out}");
+    assert!(!out.contains("warning"), "{out}");
+    assert_eq!(
+        remote_ref(&dir, "refs/heads/upstream"),
+        local_branch(&dir, "upstream")
+    );
+}
+
+#[test]
+fn pristine_tar_on_for_imports_alone_is_pushed_unless_push_turns_it_off() {
+    for (push, pushed) in [("", true), ("[push]\npristine-tar = False\n", false)] {
+        let dir = maintained();
+        add_upstream(&dir);
+        let p = &dir.path().join("pkg");
+        git(p, &["branch", "pristine-tar"]);
+        std::fs::write(
+            p.join(".git/gbp.conf"),
+            format!("[import-orig]\npristine-tar = True\n{push}"),
+        )
+        .unwrap();
+        let (ok, out, _) = update(&dir, &["--stage", "tag"]);
+        assert!(ok, "{out}");
+        assert_eq!(
+            remote_ref(&dir, "refs/heads/pristine-tar").is_some(),
+            pushed,
+            "{out}"
+        );
+    }
 }

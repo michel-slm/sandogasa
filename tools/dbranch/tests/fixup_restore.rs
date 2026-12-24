@@ -228,6 +228,16 @@ fn update(dir: &tempfile::TempDir, args: &[&str]) -> (bool, String, String) {
 }
 
 fn run(dir: &tempfile::TempDir, command: &str, args: &[&str]) -> (bool, String, String) {
+    run_with(dir, command, args, "")
+}
+
+/// [`run`] with `GBP_CONF_FILES` set; empty is as good as unset.
+fn run_with(
+    dir: &tempfile::TempDir,
+    command: &str,
+    args: &[&str],
+    gbp_conf_files: &str,
+) -> (bool, String, String) {
     let bin = stubs(dir.path());
     let out = Command::new(env!("CARGO_BIN_EXE_dbranch"))
         .args(["--no-defaults", command])
@@ -237,6 +247,7 @@ fn run(dir: &tempfile::TempDir, command: &str, args: &[&str]) -> (bool, String, 
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path())
         .env("NO_COLOR", "1")
+        .env("GBP_CONF_FILES", gbp_conf_files)
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -904,4 +915,18 @@ fn an_update_of_a_native_version_with_nothing_newer_stops() {
         out.contains("uscan finds no upstream release newer than 1.0: there is nothing to update"),
         "{out}"
     );
+}
+
+#[test]
+fn the_packaging_branch_is_known_whatever_files_gbp_is_told_to_read() {
+    // GBP_CONF_FILES leaves out the repository's own gbp.conf, which
+    // still says which branch is the Debian one: fixing it up restores
+    // the import, which a rebuild branch's fixup doesn't.
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let home = dir.path().join(".gbp.conf");
+    std::fs::write(&home, "[DEFAULT]\npristine-tar = True\n").unwrap();
+    let (ok, out, _) = run_with(&dir, "fixup", &["--dry-run"], home.to_str().unwrap());
+    assert!(ok, "{out}");
+    assert!(out.contains("$ git branch upstream upstream/1.0"), "{out}");
 }

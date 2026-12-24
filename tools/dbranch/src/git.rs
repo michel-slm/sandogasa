@@ -163,6 +163,12 @@ pub fn rev_parse(repo: &Path, rev: &str) -> Option<String> {
     (!sha.is_empty()).then_some(sha)
 }
 
+/// The repository's git directory (`git rev-parse --absolute-git-dir`),
+/// a linked worktree's own when `repo` is one.
+pub fn git_dir(repo: &Path) -> Option<std::path::PathBuf> {
+    rev_parse(repo, "--absolute-git-dir").map(Into::into)
+}
+
 /// The committer date of `rev` as seconds since the epoch
 /// (`git log -1 --format=%ct <rev>`) — when that tree state came into
 /// being, which is what a build artifact's mtime is compared against.

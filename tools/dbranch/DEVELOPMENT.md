@@ -279,22 +279,38 @@ timestamp in the same session.
   that import too. A remote that can't be fetched only warns: it need
   not be upstream's, and gbp reports a tag still missing. An empty
   `upstream-vcs-tag =` turns a value from another file off, as in gbp
-  (`upstream_vcs_tag_format`). `gbpconf::parse` reads
-  `upstream-vcs-tag` from `[import-orig]` (or `[git-import-orig]`)
-  over `[DEFAULT]`, as gbp does; the rest of gbp's sections and files
-  are #381.
+  (`upstream_vcs_tag_format`).
+- **A gbp.conf setting is read as the gbp command `dbranch` stands in
+  for would read it** (#381), with `gbpconf::read(repo, "<command>")`.
+  It merges every file gbp reads, in gbp's order
+  (`/etc/git-buildpackage/gbp.conf`, `~/.gbp.conf`, `.gbp.conf`,
+  `debian/gbp.conf`, `.git/gbp.conf`, or those `GBP_CONF_FILES` lists),
+  then puts the command's section over `[DEFAULT]`, so a `[tag]` in
+  `~/.gbp.conf` wins over a `[DEFAULT]` in `debian/gbp.conf`.
+  - Name the command whose work the code does: `import-orig` for an
+    import or its restore, `tag` for the Debian tag's name, `push` for
+    the refs the tag stage pushes. `pristine-tar` turned on for
+    `import-orig` alone is pushed too, unless something turns it off for
+    `push`, or the next clone would find the entry missing.
+  - `read_on` answers for a branch that isn't checked out, and
+    `read_repo` reads the repository's own files alone, whatever
+    `GBP_CONF_FILES` lists, for what describes its layout: `upstream-tag` in `~/.gbp.conf` doesn't make
+    every package with an `upstream` remote one packaged from git.
+  - `parse` is for code that edits `debian/gbp.conf`, which wants what
+    that one file says.
+  - The ignored test `gbp_config_agrees` compares `read` with the
+    installed `gbp config`; run it after a gbp release that changes
+    `gbp/config.py`.
 - **The tag stage names tags the way gbp does**, to see whether the
   Debian tag already tags HEAD (a rerun after a failed push) and
   whether the upstream tag exists. `gbpconf::version_to_tag` ports
   gbp's `version_to_tag` (0.9.43), DEP-14 sanitizing and the
   `%(hversion)s` and `%(version%A%B)s` forms included, and its tests
-  are gbp's doctests. The formats come from `debian/gbp.conf` over
-  `~/.gbp.conf` over gbp's defaults, `[DEFAULT]` only; a format set
-  only in a `[tag]` or `[push]` section, or in `.git/gbp.conf`, is not
-  seen (#381). A tag of the version's name on a commit other than HEAD
+  are gbp's doctests. The Debian tag's format is `gbp tag`'s, which
+  made it, even where `[push]` sets another. A tag of the version's name on a commit other than HEAD
   stops the stage, with the remedy, rather than leave it to `gbp tag`.
-  So does a `gbp tag` that made another name, which a format set
-  outside what is read gives, rather than push a tag that isn't there.
+  So does a `gbp tag` that made another name, rather than push a tag
+  that isn't there.
 - **An NMU's release is tagged but not pushed**: its packaging remote
   is the maintainer's repository, so the stage needs no remote and
   prints the `git push` command instead. Whether it is one is judged

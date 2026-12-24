@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Minimal reader for git-buildpackage config (`~/.gbp.conf`,
-//! `<repo>/debian/gbp.conf`). dbranch uses it to learn which branches
-//! are plumbing (`upstream-branch`, the pristine-tar branch) and the
-//! user's notion of the Debian branch — rather than hardcoding names.
+//! Reader for git-buildpackage's config. dbranch uses it to learn which
+//! branches are plumbing (`upstream-branch`, the pristine-tar branch),
+//! how releases are tagged, and the user's notion of the Debian branch,
+//! rather than hardcoding names.
+//!
+//! [`read`] answers as gbp does for the command dbranch stands in for:
+//! every file gbp reads, with the command's own section over
+//! `[DEFAULT]`. [`parse`] reads the `[DEFAULT]` of one file's text, for
+//! code that edits `debian/gbp.conf`.
 //!
 //! Note: `debian-branch` in a repo's `debian/gbp.conf` is typically
 //! *self-referential* (each release branch names itself), so it is
 //! **not** a reliable merge source. The merge source is detected from
-//! the global `~/.gbp.conf` value plus conventional names — see
-//! [`crate::plan::detect_debian_branch`].
+//! conventional names; see [`crate::plan::detect_debian_branch`].
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::git;
 
 /// The gbp settings dbranch cares about. Fields are `None` when the
 /// key is absent.
@@ -27,27 +34,13 @@ pub struct GbpConfig {
     /// Whether gbp signs the tags it makes (`sign-tags`).
     pub sign_tags: Option<bool>,
     /// The format naming the upstream git tag `gbp import-orig` links
-    /// each import to (`upstream-vcs-tag`), from `[import-orig]` or
-    /// `[DEFAULT]`. Empty when set to nothing, which turns off a value
-    /// from a file read earlier; see [`GbpConfig::upstream_vcs_tag_format`].
+    /// each import to (`upstream-vcs-tag`). Empty when set to nothing,
+    /// which turns off a value from a file read earlier; see
+    /// [`GbpConfig::upstream_vcs_tag_format`].
     pub upstream_vcs_tag: Option<String>,
 }
 
 impl GbpConfig {
-    /// Combine two configs: `self`'s set fields win, `fallback`
-    /// fills any that are `None` (repo config over home config).
-    pub fn or(self, fallback: GbpConfig) -> GbpConfig {
-        GbpConfig {
-            debian_branch: self.debian_branch.or(fallback.debian_branch),
-            debian_tag: self.debian_tag.or(fallback.debian_tag),
-            upstream_branch: self.upstream_branch.or(fallback.upstream_branch),
-            upstream_tag: self.upstream_tag.or(fallback.upstream_tag),
-            pristine_tar: self.pristine_tar.or(fallback.pristine_tar),
-            sign_tags: self.sign_tags.or(fallback.sign_tags),
-            upstream_vcs_tag: self.upstream_vcs_tag.or(fallback.upstream_vcs_tag),
-        }
-    }
-
     /// `debian-tag`, or gbp's default.
     pub fn debian_tag_format(&self) -> &str {
         self.debian_tag.as_deref().unwrap_or(DEFAULT_DEBIAN_TAG)
@@ -76,6 +69,35 @@ impl GbpConfig {
 pub const DEFAULT_DEBIAN_TAG: &str = "debian/%(version)s";
 pub const DEFAULT_UPSTREAM_TAG: &str = "upstream/%(version)s";
 pub const DEFAULT_UPSTREAM_BRANCH: &str = "upstream";
+
+/// The config files gbp reads, in its order, later ones winning
+/// (`GbpOptionParser.def_config_files`, 0.9.43), unless
+/// `GBP_CONF_FILES` lists others.
+const CONFIG_FILES: [&str; 5] = [
+    "/etc/git-buildpackage/gbp.conf",
+    "~/.gbp.conf",
+    "%(top_dir)s/.gbp.conf",
+    "%(top_dir)s/debian/gbp.conf",
+    "%(git_dir)s/gbp.conf",
+];
+
+/// The settings `gbp <command>`, run in `repo`, would use.
+pub fn read(repo: &Path, command: &str) -> GbpConfig {
+    settings(&texts(repo, None, false), command)
+}
+
+/// [`read`], from the repository's own files only: for a setting that
+/// says how this repository is laid out, which one in `~/.gbp.conf`,
+/// meant for every package, does not. For the same reason it reads them
+/// whatever `GBP_CONF_FILES` lists.
+pub fn read_repo(repo: &Path, command: &str) -> GbpConfig {
+    settings(&texts(repo, None, true), command)
+}
+
+/// [`read`], as if `branch` were checked out.
+pub fn read_on(repo: &Path, branch: &str, command: &str) -> GbpConfig {
+    settings(&texts(repo, Some(branch), false), command)
+}
 
 /// The tag gbp names for `version` with tag format `format`, as gbp's
 /// `DebianGitRepository.version_to_tag` does (0.9.43): `%(version)s`
@@ -151,55 +173,10 @@ fn sanitize_version(version: &str) -> String {
     out.replace('~', "_").replace(':', "%")
 }
 
-/// Parse a gbp config (Python ConfigParser style). Keys are read from
-/// the `[DEFAULT]` section (or before any section header), which is
-/// where the branch settings live, except `upstream-vcs-tag`, which
-/// `gbp import-orig` also reads from its own section (`[import-orig]`,
-/// or the older `[git-import-orig]`), overriding `[DEFAULT]`.
+/// The `[DEFAULT]` settings of one gbp config file's text, or those
+/// before any section header.
 pub fn parse(text: &str) -> GbpConfig {
-    let mut cfg = GbpConfig::default();
-    // Keys before any `[section]` belong to DEFAULT.
-    let mut in_default = true;
-    let mut in_import_orig = false;
-    let mut import_orig_vcs_tag = None;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            in_default = section.eq_ignore_ascii_case("DEFAULT");
-            in_import_orig = section == "import-orig" || section == "git-import-orig";
-            continue;
-        }
-        let Some((key, val)) = line.split_once('=') else {
-            continue;
-        };
-        let val = val.trim().trim_matches(['"', '\'']).to_string();
-        if in_import_orig {
-            if key.trim() == "upstream-vcs-tag" {
-                import_orig_vcs_tag = Some(val);
-            }
-            continue;
-        }
-        if !in_default {
-            continue;
-        }
-        match key.trim() {
-            "debian-branch" => cfg.debian_branch = Some(val),
-            "debian-tag" => cfg.debian_tag = Some(val),
-            "upstream-branch" => cfg.upstream_branch = Some(val),
-            "upstream-tag" => cfg.upstream_tag = Some(val),
-            "pristine-tar" => cfg.pristine_tar = Some(is_truthy(&val)),
-            "sign-tags" => cfg.sign_tags = Some(is_truthy(&val)),
-            "upstream-vcs-tag" => cfg.upstream_vcs_tag = Some(val),
-            _ => {}
-        }
-    }
-    if import_orig_vcs_tag.is_some() {
-        cfg.upstream_vcs_tag = import_orig_vcs_tag;
-    }
-    cfg
+    settings(&[text.to_string()], "")
 }
 
 /// The `key` of a config line (`key = value`), or `None` for blanks,
@@ -298,34 +275,163 @@ pub fn upstream_git_config(
     )
 }
 
-/// ConfigParser booleans: `1/yes/true/on` are true.
+/// The texts of the config files gbp reads in `repo`, in order; with
+/// `on`, those the work tree tracks as `on` has them. `repo_only`
+/// leaves out the files outside the repository, and `GBP_CONF_FILES`.
+fn texts(repo: &Path, on: Option<&str>, repo_only: bool) -> Vec<String> {
+    let listed = std::env::var("GBP_CONF_FILES").unwrap_or_default();
+    if listed.is_empty() || repo_only {
+        let ours = |name: &&str| !repo_only || name.starts_with("%(");
+        return texts_of(CONFIG_FILES.into_iter().filter(ours), repo, on);
+    }
+    texts_of(listed.split(':'), repo, on)
+}
+
+/// [`texts`] for a given list of names, as gbp writes them.
+fn texts_of<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    repo: &Path,
+    on: Option<&str>,
+) -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            if let Some(rest) = name.strip_prefix("%(git_dir)s/") {
+                return std::fs::read_to_string(git::git_dir(repo)?.join(rest)).ok();
+            }
+            let in_tree = name.strip_prefix("%(top_dir)s/").or_else(|| {
+                // As gbp opens it: relative to where it runs.
+                (!name.starts_with(['/', '~'])).then_some(name)
+            });
+            match in_tree {
+                Some(rest) => tree_file(repo, on, rest),
+                None => {
+                    let path = match name.strip_prefix("~/") {
+                        Some(rest) => Path::new(&home).join(rest),
+                        None => PathBuf::from(name),
+                    };
+                    std::fs::read_to_string(path).ok()
+                }
+            }
+        })
+        .collect()
+}
+
+/// The text of `path` in the work tree or, with `on`, as checking that
+/// branch out would leave it: the branch's, or the work tree's when it
+/// is there untracked.
+fn tree_file(repo: &Path, on: Option<&str>, path: &str) -> Option<String> {
+    if let Some(branch) = on {
+        let committed = git::show_file(repo, branch, path);
+        if committed.is_some() || git::show_file(repo, "HEAD", path).is_some() {
+            return committed;
+        }
+    }
+    std::fs::read_to_string(repo.join(path)).ok()
+}
+
+/// The settings `command` gets from config file texts, in the order gbp
+/// reads them. The files are merged section by section, so a command's
+/// section in any file wins over `[DEFAULT]` in all of them. gbp also
+/// still takes the sections' older names, `[gbp-<command>]` and
+/// `[git-<command>]`, each read with `[DEFAULT]` under it, before
+/// `[<command>]`.
+fn settings(texts: &[String], command: &str) -> GbpConfig {
+    let mut sections = Sections::new();
+    for text in texts {
+        read_sections(text, &mut sections);
+    }
+    let default = sections.remove("DEFAULT").unwrap_or_default();
+    let mut values = default.clone();
+    for prefix in ["gbp", "git"] {
+        if let Some(old) = sections.remove(&format!("{prefix}-{command}")) {
+            values.extend(default.clone());
+            values.extend(old);
+        }
+    }
+    values.extend(sections.remove(command).unwrap_or_default());
+    let truthy = |key: &str| values.get(key).map(|v| is_truthy(v));
+    let value = |key: &str| values.get(key).cloned();
+    GbpConfig {
+        debian_branch: value("debian-branch"),
+        debian_tag: value("debian-tag"),
+        upstream_branch: value("upstream-branch"),
+        upstream_tag: value("upstream-tag"),
+        pristine_tar: truthy("pristine-tar"),
+        sign_tags: truthy("sign-tags"),
+        upstream_vcs_tag: value("upstream-vcs-tag"),
+    }
+}
+
+/// Config sections by name, each with its keys (in lower case) and
+/// values.
+type Sections = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Add a config file's text to `sections`, the way Python's
+/// ConfigParser reads it: `key = value` or `key: value`, whole-line `#`
+/// and `;` comments, and lines indented deeper than their key
+/// continuing its value. Keys before any section, which gbp refuses,
+/// go to `[DEFAULT]`.
+fn read_sections(text: &str, sections: &mut Sections) {
+    let mut section = "DEFAULT".to_string();
+    // The last key read, and how far it was indented.
+    let mut last: Option<(String, usize)> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        let keys = sections.entry(section.clone()).or_default();
+        if let Some((key, depth)) = &last
+            && indent > *depth
+        {
+            if let Some(value) = keys.get_mut(key) {
+                value.push('\n');
+                value.push_str(line);
+            }
+            continue;
+        }
+        // Up to the last `]`: what follows it, such as a comment, is
+        // ignored.
+        if let Some((name, _)) = line.strip_prefix('[').and_then(|s| s.rsplit_once(']')) {
+            section = name.to_string();
+            last = None;
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(['=', ':']) {
+            let key = key.trim().to_lowercase();
+            keys.insert(key.clone(), value.trim().to_string());
+            last = Some((key, indent));
+        }
+    }
+}
+
+/// gbp's booleans, `True` and `1` in any case, with an optional ` #`
+/// comment after, and ConfigParser's `yes` and `on`, which gbp refuses.
 fn is_truthy(val: &str) -> bool {
+    let val = val.split_once(" #").map_or(val, |(v, _)| v).trim();
     matches!(
         val.to_ascii_lowercase().as_str(),
         "1" | "yes" | "true" | "on"
     )
 }
 
-/// Read `~/.gbp.conf` (empty config if absent/unreadable).
-pub fn read_home() -> GbpConfig {
-    std::env::var_os("HOME")
-        .map(|h| Path::new(&h).join(".gbp.conf"))
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| parse(&t))
-        .unwrap_or_default()
-}
-
-/// Read `<repo>/debian/gbp.conf` (empty config if absent/unreadable).
-pub fn read_repo(repo: &Path) -> GbpConfig {
-    std::fs::read_to_string(repo.join("debian/gbp.conf"))
-        .ok()
-        .map(|t| parse(&t))
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The settings `command` gets from files' texts, in gbp's order.
+    fn merged(texts: &[&str], command: &str) -> GbpConfig {
+        let texts: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
+        settings(&texts, command)
+    }
+
+    /// The `upstream-tag` of [`merged`].
+    fn upstream_tag(texts: &[&str], command: &str) -> Option<String> {
+        merged(texts, command).upstream_tag
+    }
 
     #[test]
     fn upstream_vcs_tag_is_read_from_import_origs_section_over_default() {
@@ -334,34 +440,193 @@ mod tests {
                     debian-branch = debian/latest\nupstream-branch = upstream\n\n\
                     [import-orig]\nupstream-vcs-tag = distribution-gpg-keys-%(version)s-1\n\n\
                     [dch]\ngit-log = --first-parent\n";
-        let cfg = parse(text);
+        let cfg = merged(&[text], "import-orig");
         assert_eq!(
-            cfg.upstream_vcs_tag.as_deref(),
+            cfg.upstream_vcs_tag_format(),
             Some("distribution-gpg-keys-%(version)s-1")
         );
-        // Other sections' keys stay out of the DEFAULT settings.
         assert_eq!(cfg.debian_branch.as_deref(), Some("debian/latest"));
-        let both = "[DEFAULT]\nupstream-vcs-tag = v%(version)s\n[git-import-orig]\n\
-                    upstream-vcs-tag = release-%(version)s\n";
+        assert_eq!(cfg.sign_tags, Some(true));
+        assert_eq!(merged(&[text], "tag").upstream_vcs_tag, None);
+        // Set to nothing in [import-orig]: off, even over another file.
+        let home = "[DEFAULT]\nupstream-vcs-tag = v%(version)s\n";
+        let off = "[import-orig]\nupstream-vcs-tag =\n";
         assert_eq!(
-            parse(both).upstream_vcs_tag.as_deref(),
-            Some("release-%(version)s")
+            merged(&[home, off], "import-orig").upstream_vcs_tag_format(),
+            None
         );
-        let default_only = "[DEFAULT]\nupstream-vcs-tag = v%(version)s\n[buildpackage]\n\
-                            upstream-vcs-tag = ignored\n";
         assert_eq!(
-            parse(default_only).upstream_vcs_tag.as_deref(),
+            merged(&[home], "import-orig").upstream_vcs_tag_format(),
             Some("v%(version)s")
         );
-        assert_eq!(parse("[DEFAULT]\n").upstream_vcs_tag, None);
-        // Set to nothing in [import-orig]: off, even over another file.
-        let off = parse(
-            "[DEFAULT]\nupstream-vcs-tag = v%(version)s\n[import-orig]\nupstream-vcs-tag =\n",
+    }
+
+    #[test]
+    fn files_and_sections_merge_as_gbp_merges_them() {
+        // What gbp 0.9.43's GbpOptionParserDebian answers for each.
+        let (a, b) = (Some("a".to_string()), Some("b".to_string()));
+        // A later file wins.
+        let default_a = "[DEFAULT]\nupstream-tag = a\n";
+        let default_b = "[DEFAULT]\nupstream-tag = b\n";
+        assert_eq!(upstream_tag(&[default_a, default_b], "tag"), b);
+        // The command's section wins over a later file's [DEFAULT], and
+        // means nothing to another command.
+        let tag_a = "[tag]\nupstream-tag = a\n";
+        assert_eq!(upstream_tag(&[tag_a, default_b], "tag"), a);
+        assert_eq!(upstream_tag(&[tag_a, default_b], "push"), b);
+        assert_eq!(upstream_tag(&[tag_a], "push"), None);
+        // The older names: [git-…] over [gbp-…], and the current name
+        // over both, wherever they are.
+        let old = "[git-tag]\nupstream-tag = b\n[gbp-tag]\nupstream-tag = x\n";
+        assert_eq!(upstream_tag(&[old], "tag"), b);
+        assert_eq!(upstream_tag(&[tag_a, old], "tag"), a);
+        // [git-…] is read with [DEFAULT] under it, over [gbp-…].
+        let reset = "[gbp-tag]\nupstream-tag = x\n[git-tag]\nsign-tags = True\n";
+        assert_eq!(upstream_tag(&[default_a, reset], "tag"), a);
+        assert_eq!(upstream_tag(&[reset], "tag"), Some("x".to_string()));
+    }
+
+    #[test]
+    fn a_file_is_read_as_configparser_reads_it() {
+        let read = |text: &str| upstream_tag(&[text], "tag").unwrap_or_default();
+        assert_eq!(read("[DEFAULT]\nupstream-tag: c\n"), "c");
+        assert_eq!(read("[DEFAULT]\nUpstream-Tag=c\n"), "c");
+        assert_eq!(read("[default]\nupstream-tag=c\n"), "");
+        // Kept as they are: quotes and what looks like a comment.
+        assert_eq!(read("[DEFAULT]\nupstream-tag = 'q'\n"), "'q'");
+        assert_eq!(read("[DEFAULT]\nupstream-tag=c # x\n"), "c # x");
+        // A header may have a comment after it.
+        let commented = "[DEFAULT]\nupstream-tag=a\n[tag] # x\nupstream-tag=c\n";
+        assert_eq!(read(commented), "c");
+        assert_eq!(upstream_tag(&[commented], "push"), Some("a".to_string()));
+        // A deeper line continues the value, whatever it looks like.
+        assert_eq!(read("[DEFAULT]\nupstream-tag=c\n  d\n"), "c\nd");
+        let list = "[DEFAULT]\nupstream-tag = c\nfilter = [\n  'a',\n  upstream-tag = x\n  ]\n";
+        assert_eq!(read(list), "c");
+        // The key indented itself, and no value continuing a section.
+        assert_eq!(
+            read("[DEFAULT]\n  upstream-tag = c\n  debian-tag = d\n"),
+            "c"
         );
-        assert_eq!(off.upstream_vcs_tag_format(), None);
-        let home = parse("[DEFAULT]\nupstream-vcs-tag = v%(version)s\n");
-        assert_eq!(home.upstream_vcs_tag_format(), Some("v%(version)s"));
-        assert_eq!(off.or(home).upstream_vcs_tag_format(), None);
+        assert!(is_truthy("True # sign them"));
+        assert!(!is_truthy("False"));
+    }
+
+    #[test]
+    fn every_file_in_the_repository_is_read_in_gbps_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(p)
+                .status();
+            assert!(ok.unwrap().success());
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "T"]);
+        git(&["config", "user.email", "t@x"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::create_dir_all(p.join("debian")).unwrap();
+        let tag = |cfg: GbpConfig| cfg.upstream_tag.unwrap_or_default();
+        for (file, value) in [
+            (".gbp.conf", "top"),
+            ("debian/gbp.conf", "debian"),
+            (".git/gbp.conf", "git"),
+        ] {
+            std::fs::write(p.join(file), format!("[DEFAULT]\nupstream-tag = {value}\n")).unwrap();
+            assert_eq!(tag(read(p, "tag")), value);
+            assert_eq!(tag(read_repo(p, "tag")), value);
+        }
+        // Files listed otherwise, as in GBP_CONF_FILES: relative to the
+        // repository, or in full.
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), "[DEFAULT]\nupstream-tag = out\n").unwrap();
+        let of = |names: &[&str]| {
+            let texts = texts_of(names.iter().copied(), p, None);
+            tag(settings(&texts, "tag"))
+        };
+        let full = outside.path().to_str().unwrap();
+        assert_eq!(of(&["debian/gbp.conf", full]), "out");
+        assert_eq!(of(&[full, "debian/gbp.conf"]), "debian");
+        assert_eq!(of(&["missing"]), "");
+        std::fs::remove_file(p.join(".git/gbp.conf")).unwrap();
+        // Another branch's debian/gbp.conf, not the one checked out; the
+        // untracked .gbp.conf stays whichever branch is.
+        git(&["add", "debian"]);
+        git(&["commit", "-qm", "main"]);
+        git(&["switch", "-q", "-c", "other"]);
+        std::fs::write(p.join("debian/gbp.conf"), "[tag]\nupstream-tag = other\n").unwrap();
+        git(&["commit", "-qam", "other"]);
+        git(&["switch", "-q", "-c", "none"]);
+        git(&["rm", "-q", "debian/gbp.conf"]);
+        git(&["commit", "-qm", "none"]);
+        git(&["switch", "-q", "main"]);
+        assert_eq!(tag(read_on(p, "other", "tag")), "other");
+        assert_eq!(tag(read_on(p, "other", "push")), "top");
+        assert_eq!(tag(read_on(p, "none", "tag")), "top");
+        assert_eq!(tag(read(p, "tag")), "debian");
+    }
+
+    /// [`read`] against the installed gbp's own answers. After a gbp
+    /// release that touches `gbp/config.py`, run
+    /// `cargo test -p dbranch --lib gbp_config_agrees -- --ignored`.
+    #[test]
+    #[ignore = "needs git-buildpackage"]
+    fn gbp_config_agrees() {
+        // Four at a time: gbp takes a while to start.
+        std::thread::scope(|s| {
+            for part in 0..4 {
+                s.spawn(move || compare_with_gbp(part));
+            }
+        });
+    }
+
+    /// Every fourth of [`gbp_config_agrees`]'s cases, from `part`.
+    fn compare_with_gbp(part: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let run = |argv: &[&str]| {
+            let out = std::process::Command::new(argv[0])
+                .args(&argv[1..])
+                .current_dir(p)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{argv:?}: {out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            text.strip_suffix('\n').unwrap_or(&text).to_string()
+        };
+        run(&["git", "init", "-q"]);
+        std::fs::create_dir_all(p.join("debian")).unwrap();
+        let files = [".gbp.conf", "debian/gbp.conf", ".git/gbp.conf"];
+        let texts = [
+            "",
+            "[DEFAULT]\nupstream-tag = a/%(version)s\nupstream-branch: main\n",
+            "[tag] # x\nupstream-tag = b/%(version)s\n[push]\nUpstream-Tag = p/%(version)s\n",
+            "[git-tag]\nupstream-branch = old\n[gbp-tag]\nupstream-tag = older\n",
+            "[DEFAULT]\n# x\nfilter = [\n  'a',\n  ]\nupstream-tag = 'q' # c\n\
+             [default]\nupstream-branch = no\n[push]\nupstream-branch =\n",
+        ];
+        for i in (part..texts.len().pow(3)).step_by(4) {
+            let picked = [i % 5, i / 5 % 5, i / 25];
+            // Each pair of files, and each one alone.
+            if picked.iter().all(|n| *n != 0) {
+                continue;
+            }
+            for (file, n) in files.iter().zip(picked) {
+                std::fs::write(p.join(file), texts[n]).unwrap();
+            }
+            for command in ["tag", "push"] {
+                let cfg = read(p, command);
+                for (key, ours) in [
+                    ("upstream-tag", cfg.upstream_tag_format()),
+                    ("upstream-branch", cfg.upstream_branch_name()),
+                ] {
+                    let gbps = run(&["gbp", "config", &format!("{command}.{key}")]);
+                    assert_eq!(ours, gbps, "{command}.{key} with texts {picked:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -414,11 +679,6 @@ mod tests {
             parse("[DEFAULT]\ndebian-tag = ubuntu/%(version)s\nupstream-tag = v%(version)s\n");
         assert_eq!(cfg.debian_tag_format(), "ubuntu/%(version)s");
         assert_eq!(cfg.upstream_tag_format(), "v%(version)s");
-        let home = parse("[DEFAULT]\ndebian-tag = home/%(version)s\n");
-        assert_eq!(
-            GbpConfig::default().or(home).debian_tag_format(),
-            "home/%(version)s"
-        );
     }
 
     #[test]

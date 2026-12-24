@@ -104,11 +104,12 @@ pub fn detect(
             None => Ok(None),
         };
     }
-    let Some(tag_format) = gbpconf::read_repo(repo).upstream_tag else {
+    let Some(tag_format) = gbpconf::read_repo(repo, "export-orig").upstream_tag else {
         return Err(format!(
-            "remote {name} holds upstream's git, but debian/gbp.conf sets no \
-             upstream-tag (e.g. `upstream-tag = v%(version)s`), so its release \
-             tags cannot be named"
+            "remote {name} holds upstream's git, but the repository's gbp.conf sets no \
+             upstream-tag for gbp export-orig (e.g. `upstream-tag = v%(version)s` in \
+             the [DEFAULT] section of debian/gbp.conf), so its release tags cannot \
+             be named"
         )
         .into());
     };
@@ -1248,6 +1249,16 @@ mod tests {
         // Remote but no upstream-tag: an error naming the fix.
         let err = detect(p, None).unwrap_err().to_string();
         assert!(err.contains("upstream-tag"), "{err}");
+        // Set for gbp push alone, export-orig wouldn't see it: the error
+        // says where it belongs.
+        std::fs::create_dir_all(p.join("debian")).unwrap();
+        std::fs::write(
+            p.join("debian/gbp.conf"),
+            "[push]\nupstream-tag = v%(version)s\n",
+        )
+        .unwrap();
+        let err = detect(p, None).unwrap_err().to_string();
+        assert!(err.contains("in the [DEFAULT] section"), "{err}");
         std::fs::create_dir_all(p.join("debian")).unwrap();
         std::fs::write(
             p.join("debian/gbp.conf"),

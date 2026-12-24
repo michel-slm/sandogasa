@@ -1037,7 +1037,7 @@ fn fetch_upstream_vcs_tags(
     branch: &str,
     packaging: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = gbpconf::read_repo(repo).or(gbpconf::read_home());
+    let cfg = gbpconf::read(repo, "import-orig");
     let Some(format) = cfg.upstream_vcs_tag_format() else {
         return Ok(());
     };
@@ -1141,10 +1141,14 @@ enum Import {
 /// there is nothing to update.
 fn imported_earlier(repo: &Path) -> Result<Import, Box<dyn std::error::Error>> {
     let (_, version) = top_package_version(repo)?;
-    let cfg = gbpconf::read_repo(repo).or(gbpconf::read_home());
     let upstream_version = plan::upstream_version(&version);
-    let upstream_tag = gbpconf::version_to_tag(cfg.upstream_tag_format(), upstream_version);
-    let debian_tag = gbpconf::version_to_tag(cfg.debian_tag_format(), &version);
+    // Each tag as the gbp command that makes it names it.
+    let upstream_tag = gbpconf::version_to_tag(
+        gbpconf::read(repo, "import-orig").upstream_tag_format(),
+        upstream_version,
+    );
+    let debian_tag =
+        gbpconf::version_to_tag(gbpconf::read(repo, "tag").debian_tag_format(), &version);
     let tagged = |tag: &str| git::rev_parse(repo, &format!("refs/tags/{tag}")).is_some();
     if !version.contains('-') {
         // Native: there is no upstream import to have done.
@@ -1591,8 +1595,7 @@ fn warn_if_changelog_behind(ui: &Ui, repo: &Path, up: &UpstreamGit, version: &st
 /// in use, and classifying by name reads `debian/latest` as a release
 /// codename.
 fn debian_packaging_branch(repo: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(repo.join("debian/gbp.conf")).ok()?;
-    gbpconf::parse(&text).debian_branch
+    gbpconf::read_repo(repo, "dch").debian_branch
 }
 
 /// Make `debian/gbp.conf` name upstream's mainline as
@@ -1690,7 +1693,7 @@ fn restore_upstream(
     if !version.contains('-') || upstream::detect(repo, None)?.is_some() {
         return Ok(());
     }
-    let cfg = gbpconf::read_repo(repo).or(gbpconf::read_home());
+    let cfg = gbpconf::read(repo, "import-orig");
     let upstream_version = plan::upstream_version(&version).to_string();
     let tag = gbpconf::version_to_tag(cfg.upstream_tag_format(), &upstream_version);
     let upstream = cfg.upstream_branch_name().to_string();
@@ -2920,13 +2923,19 @@ fn tag_stage(
         }
     }
     let (_, version) = top_package_version(repo)?;
-    let cfg = gbpconf::read_repo(repo).or(gbpconf::read_home());
+    // The push does `gbp push`'s work, with the Debian tag `gbp tag` made.
+    let mut cfg = gbpconf::read(repo, "push");
+    // pristine-tar on for the imports alone is still theirs to publish,
+    // where nothing turns it off for the push: the next clone needs it.
+    cfg.pristine_tar = cfg
+        .pristine_tar
+        .or(gbpconf::read(repo, "import-orig").pristine_tar);
     let branch = git::current_branch(repo)?;
     if push {
         sync_release_branches(ui, repo, remote, &branch, &cfg, &version)?;
     }
 
-    let tag = gbpconf::version_to_tag(cfg.debian_tag_format(), &version);
+    let tag = gbpconf::version_to_tag(gbpconf::read(repo, "tag").debian_tag_format(), &version);
     let tagged = git::rev_parse(repo, &format!("{tag}^{{commit}}"));
     let head = git::rev_parse(repo, "HEAD");
     if tagged.is_some() && tagged == head {
@@ -2945,10 +2954,8 @@ fn tag_stage(
         if !ui.dry_run && made != git::rev_parse(repo, "HEAD") {
             return Err(format!(
                 "gbp tag did not make {tag}, the tag dbranch derives from \
-                 debian-tag in the [DEFAULT] section of debian/gbp.conf or \
-                 ~/.gbp.conf; a debian-tag set elsewhere (a [tag] section, \
-                 .git/gbp.conf) is not read yet (#381). Push the tag gbp made \
-                 by hand: git push {remote} tag <tag>"
+                 debian-tag in gbp.conf, as gbp config tag.debian-tag shows it. \
+                 Push the tag gbp made by hand: git push {remote} tag <tag>"
             )
             .into());
         }
@@ -2960,7 +2967,7 @@ fn tag_stage(
         } else {
             remote
         };
-        let (refspecs, _) = release_refspecs(ui, repo, remote, &branch, &cfg, &version);
+        let (refspecs, _) = release_refspecs(ui, repo, remote, &branch, &cfg, &tag, &version);
         // The placeholder stays bare; the refspecs are quoted as the
         // narration quotes them.
         eprintln!(
@@ -2970,7 +2977,7 @@ fn tag_stage(
         );
         return Ok(());
     }
-    let (refspecs, missing) = release_refspecs(ui, repo, remote, &branch, &cfg, &version);
+    let (refspecs, missing) = release_refspecs(ui, repo, remote, &branch, &cfg, &tag, &version);
     if !missing.is_empty() {
         eprintln!(
             "warning: not here or on {remote}, so not pushed: {}; recreate \
@@ -3005,6 +3012,7 @@ fn release_refspecs(
     remote: &str,
     branch: &str,
     cfg: &gbpconf::GbpConfig,
+    debian_tag: &str,
     version: &str,
 ) -> (Vec<String>, Vec<String>) {
     // `ours` (a rev) ahead of `remote`'s `name`, or `remote` lacking it.
@@ -3024,8 +3032,7 @@ fn release_refspecs(
             None => None,
         }
     };
-    let debian_tag = gbpconf::version_to_tag(cfg.debian_tag_format(), version);
-    let mut refspecs = vec!["tag".to_string(), debian_tag];
+    let mut refspecs = vec!["tag".to_string(), debian_tag.to_string()];
     let mut missing = Vec::new();
     if behind(branch, &format!("refs/heads/{branch}")) {
         refspecs.push(branch.to_string());
@@ -3037,18 +3044,24 @@ fn release_refspecs(
         let has_tag = git::rev_parse(repo, &tag_commit).is_some();
         match has_tag {
             true => refspecs.extend(["tag".to_string(), tag.clone()]),
+            // Set to nothing, gbp push leaves it out.
+            false if tag.is_empty() => {}
             false => missing.push(format!("upstream tag {tag}")),
         }
         let upstream = cfg.upstream_branch_name();
         // Packaged from upstream's git, there may be no upstream branch
         // at all; gbp push would stop on that, so it is only left out.
         let from_upstream_git = matches!(upstream::detect(repo, None), Ok(Some(_)));
-        if upstream != branch {
+        if upstream != branch && !upstream.is_empty() {
             match local(upstream) {
                 None if from_upstream_git => {}
                 None => missing.push(format!("upstream branch {upstream}")),
                 Some(_) if has_tag && behind(upstream, &tag_commit) => {
                     refspecs.push(format!("{tag_commit}:refs/heads/{upstream}"))
+                }
+                // No tag to stop at: the whole branch.
+                Some(ours) if tag.is_empty() && behind(upstream, &ours) => {
+                    refspecs.push(upstream.to_string())
                 }
                 Some(_) => {}
             }
@@ -3074,10 +3087,7 @@ fn debian_tag_on(repo: &Path, branch: &str) -> bool {
         return false;
     };
     // The branch's own gbp.conf: it may not be the one checked out.
-    let cfg = git::show_file(repo, branch, "debian/gbp.conf")
-        .map(|text| gbpconf::parse(&text))
-        .unwrap_or_default()
-        .or(gbpconf::read_home());
+    let cfg = gbpconf::read_on(repo, branch, "tag");
     let tag = gbpconf::version_to_tag(cfg.debian_tag_format(), &header.version);
     let tagged = git::rev_parse(repo, &format!("{tag}^{{commit}}"));
     tagged.is_some() && tagged == git::rev_parse(repo, &format!("refs/heads/{branch}"))
@@ -3140,7 +3150,7 @@ fn bring_in_release_branches(
             branches.push("pristine-tar".to_string());
         }
     }
-    for branch in branches.iter().filter(|b| *b != current) {
+    for branch in branches.iter().filter(|b| *b != current && !b.is_empty()) {
         if !git::remote_branch_exists(repo, remote, branch) {
             continue;
         }
