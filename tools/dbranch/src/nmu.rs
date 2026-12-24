@@ -10,6 +10,8 @@
 //! upload.", usually a DELAYED upload, and, on each bug it closes, the
 //! debdiff and a note that the upload is waiting in DELAYED.
 
+use crate::bts::{Bug, Person, people};
+
 /// How long an upload waits in the DELAYED queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delay {
@@ -23,13 +25,26 @@ pub enum Delay {
 /// What the top changelog entry says about an NMU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nmu {
-    /// The address that signs the entry.
-    pub signer: String,
+    /// Who signs the entry.
+    pub signer: Person,
+    /// Who is in `Maintainer` and `Uploaders`.
+    pub maintainers: Vec<Person>,
     /// Bug numbers the entry closes.
     pub closes: Vec<u32>,
     /// What the entry does differently from an NMU's: the version or
     /// the first line. Empty when it follows the reference.
     pub problems: Vec<String>,
+}
+
+/// The delay the Developer's Reference recommends for an NMU, from the
+/// bugs it fixes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suggestion {
+    pub days: u8,
+    /// Which of [`RECOMMENDED_DELAYS`] applies, and what decided it.
+    pub reason: String,
+    /// What is known of each bug, a line each.
+    pub evidence: Vec<String>,
 }
 
 /// The mail telling a bug that its fix waits in DELAYED: to
@@ -78,6 +93,19 @@ pub const DELAYED_HOST: &str = "ftp-master";
 /// The longest delay the DELAYED queue offers.
 pub const MAX_DELAY: u8 = 15;
 
+/// The Developer's Reference's recommended delays in days, and the
+/// uploads each is for ("When and how to do an NMU").
+pub const RECOMMENDED_DELAYS: [(u8, &str); 4] = [
+    (
+        0,
+        "only release-critical bugs older than 7 days, with no maintainer activity for \
+         7 days and no sign of a fix in progress",
+    ),
+    (2, "only release-critical bugs older than 7 days"),
+    (5, "only release-critical and important bugs"),
+    (15, "other NMUs"),
+];
+
 /// Parse `--delayed`: a number of days from 0 to 15, or `none`.
 pub fn parse_delay(value: &str) -> Result<Delay, String> {
     if value.eq_ignore_ascii_case("none") {
@@ -99,8 +127,10 @@ pub fn parse_delay(value: &str) -> Result<Delay, String> {
 pub fn detect(changelog: &str, control: &str) -> Option<Nmu> {
     let entry = top_entry(changelog);
     let signer = signer(&entry)?;
-    let maintainers = maintainer_emails(control);
-    if maintainers.is_empty() || maintainers.iter().any(|m| m.eq_ignore_ascii_case(&signer)) {
+    let maintainers = maintainers(control);
+    // By address alone, as dch does.
+    let listed = |m: &Person| m.address.eq_ignore_ascii_case(&signer.address);
+    if maintainers.is_empty() || maintainers.iter().any(listed) {
         return None;
     }
     let first_line = entry
@@ -126,8 +156,106 @@ pub fn detect(changelog: &str, control: &str) -> Option<Nmu> {
     }
     Some(Nmu {
         signer,
+        maintainers,
         closes: closes(&entry.join("\n")),
         problems,
+    })
+}
+
+/// The delay the Developer's Reference recommends for `nmu`, at `now`
+/// (seconds since the epoch), given the bugs it closes. `None` when the
+/// tracker's answer lacks one of them.
+///
+/// The reference's 0 days asks for no maintainer activity and no sign of
+/// a fix in progress, which a log shows only in part: a team's member
+/// need not be listed as a maintainer. So any recent message from
+/// someone other than the reporter and the uploader rules it out.
+pub fn suggest_delay(nmu: &Nmu, bugs: &[Bug], now: i64) -> Option<Suggestion> {
+    let bugs: Vec<&Bug> = nmu
+        .closes
+        .iter()
+        .map(|n| bugs.iter().find(|b| b.number == *n))
+        .collect::<Option<_>>()?;
+    let recent = |then: i64| now - then <= 7 * DAY;
+    let maintains = |p: &Person| nmu.maintainers.iter().any(|m| m.is(p));
+    // The last message that may be the maintainers'. A reporter who is
+    // one counts, told by the tracker's record of them too, whose name
+    // is always decoded.
+    let last_reply = |bug: &Bug| {
+        let reported_by_maintainer = maintains(&bug.submitter);
+        let messages = bug.messages.as_ref()?.iter().rev();
+        messages
+            .filter(|m| !m.from.is(&nmu.signer))
+            .find(|m| reported_by_maintainer || maintains(&m.from) || !m.from.is(&bug.submitter))
+            .cloned()
+    };
+    let lesser = |b: &&&Bug| !b.is_release_critical();
+    let (days, why) = if bugs.is_empty() {
+        (15, "it closes no bug".to_string())
+    } else if let Some(bug) = bugs
+        .iter()
+        .filter(lesser)
+        .find(|b| b.severity != "important")
+        .or(bugs.iter().find(lesser))
+    {
+        let days = if bug.severity == "important" { 5 } else { 15 };
+        (days, format!("#{} is {}", bug.number, bug.severity))
+    } else if let Some(bug) = bugs.iter().find(|b| recent(b.reported)) {
+        let ago = ago(now - bug.reported);
+        (5, format!("#{} was reported {ago}", bug.number))
+    } else if let Some(bug) = bugs.iter().find(|b| b.tags.iter().any(|t| t == "pending")) {
+        (2, format!("#{} is tagged pending", bug.number))
+    } else if let Some(bug) = bugs.iter().find(|b| b.done) {
+        (2, format!("#{} is closed already", bug.number))
+    } else if let Some(bug) = bugs.iter().find(|b| b.messages.is_none()) {
+        (2, format!("the log of #{} could not be read", bug.number))
+    } else if let Some(reply) = bugs
+        .iter()
+        .filter_map(|b| last_reply(b))
+        .find(|m| recent(m.received))
+    {
+        let ago = ago(now - reply.received);
+        let did = if reply.report { "reported" } else { "wrote to" };
+        (2, format!("{} {did} #{} {ago}", reply.from, reply.bug))
+    } else {
+        (0, "nobody else wrote to them in that time".to_string())
+    };
+    let rule = RECOMMENDED_DELAYS
+        .iter()
+        .find(|(d, _)| *d == days)
+        .map(|(_, rule)| *rule)
+        .unwrap_or_default();
+    let evidence = bugs
+        .iter()
+        .map(|bug| {
+            let last = match (&bug.messages, last_reply(bug)) {
+                (None, _) => "log not read".to_string(),
+                (_, None) => "no reply from anyone else".to_string(),
+                (_, Some(m)) => {
+                    let role = match maintains(&m.from) {
+                        true => ", a maintainer",
+                        false => "",
+                    };
+                    let merged = match (m.bug == bug.number, m.report) {
+                        (true, _) => String::new(),
+                        (_, false) => format!(", to #{}, merged with it", m.bug),
+                        (_, true) => format!(", reporting #{}, merged with it", m.bug),
+                    };
+                    let ago = ago(now - m.received);
+                    format!("last reply {ago} from {}{role}{merged}", m.from)
+                }
+            };
+            let reported = ago(now - bug.reported);
+            format!(
+                "#{}: {}, reported {reported}, {last}",
+                bug.number, bug.severity
+            )
+        })
+        .collect();
+    Some(Suggestion {
+        days,
+        reason: format!("{rule} ({why})"),
+        evidence,
     })
 }
 
@@ -331,15 +459,27 @@ fn top_entry(changelog: &str) -> Vec<&str> {
     entry
 }
 
-/// The address in the entry's ` -- Name <address>  date` trailer.
-fn signer(entry: &[&str]) -> Option<String> {
-    let trailer = entry.last()?.strip_prefix(" -- ")?;
-    angle_addresses(trailer).into_iter().next()
+/// Seconds in a day.
+const DAY: i64 = 24 * 60 * 60;
+
+/// A number of seconds as an age in days.
+fn ago(seconds: i64) -> String {
+    match seconds / DAY {
+        ..=0 => "less than a day ago".to_string(),
+        1 => "1 day ago".to_string(),
+        days => format!("{days} days ago"),
+    }
 }
 
-/// The addresses in the source stanza's `Maintainer` and `Uploaders`
+/// Who signs the entry, from its ` -- Name <address>  date` trailer.
+fn signer(entry: &[&str]) -> Option<Person> {
+    let trailer = entry.last()?.strip_prefix(" -- ")?;
+    people(trailer).into_iter().next()
+}
+
+/// The people in the source stanza's `Maintainer` and `Uploaders`
 /// fields, `Uploaders` continuation lines included.
-fn maintainer_emails(control: &str) -> Vec<String> {
+fn maintainers(control: &str) -> Vec<Person> {
     let mut out = Vec::new();
     let mut in_field = false;
     for line in control.lines() {
@@ -351,28 +491,19 @@ fn maintainer_emails(control: &str) -> Vec<String> {
         }
         if line.starts_with([' ', '\t']) {
             if in_field {
-                out.extend(angle_addresses(line));
+                out.extend(people(line));
             }
             continue;
         }
-        let field = line.split_once(':').map(|(f, _)| f.trim());
-        in_field = field.is_some_and(|f| {
-            f.eq_ignore_ascii_case("Maintainer") || f.eq_ignore_ascii_case("Uploaders")
-        });
+        let (field, value) = line.split_once(':').unwrap_or_default();
+        in_field = ["Maintainer", "Uploaders"]
+            .iter()
+            .any(|f| field.trim().eq_ignore_ascii_case(f));
         if in_field {
-            out.extend(angle_addresses(line));
+            out.extend(people(value));
         }
     }
     out
-}
-
-/// Every `<address>` in a line.
-fn angle_addresses(line: &str) -> Vec<String> {
-    line.split('<')
-        .skip(1)
-        .filter_map(|part| part.split_once('>'))
-        .map(|(address, _)| address.trim().to_string())
-        .collect()
 }
 
 /// Why a version isn't an NMU's, or `None` when it is: a non-native
@@ -489,6 +620,158 @@ Maintainer: Not The Source <other@example.org>
         assert!(parse_delay("soon").is_err());
     }
 
+    /// 2026-12-01 12:00 UTC.
+    const NOW: i64 = 1796126400;
+
+    /// A bug reported `days` before [`NOW`] by A Reporter, with replies
+    /// given as days before it and who from.
+    fn bug(number: u32, severity: &str, days: i64, replies: &[(i64, &str)]) -> Bug {
+        let who = |s: &str| people(s).remove(0);
+        Bug {
+            number,
+            severity: severity.to_string(),
+            reported: NOW - days * DAY,
+            tags: Vec::new(),
+            submitter: who("A Reporter <reporter@example.org>"),
+            done: false,
+            merged: Vec::new(),
+            messages: Some(
+                replies
+                    .iter()
+                    .map(|(days, from)| crate::bts::Message {
+                        bug: number,
+                        report: false,
+                        received: NOW - days * DAY,
+                        from: who(from),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The suggestion for an NMU by An Uploader closing `bugs`.
+    fn suggest(bugs: &[Bug]) -> Suggestion {
+        let who = "An Uploader <uploader@example.org>";
+        let text = changelog("1.25-1.1", "Non-maintainer upload.", who);
+        let mut nmu = detect(&text, CONTROL).unwrap();
+        nmu.closes = bugs.iter().map(|b| b.number).collect();
+        suggest_delay(&nmu, bugs, NOW).unwrap()
+    }
+
+    #[test]
+    fn the_severity_and_age_of_the_bugs_pick_the_delay() {
+        assert_eq!(suggest(&[]).days, 15);
+        assert!(suggest(&[]).reason.contains("it closes no bug"));
+        let old = bug(1, "serious", 98, &[]);
+        assert_eq!(suggest(std::slice::from_ref(&old)).days, 0);
+        // One lesser or newer bug decides for the upload.
+        let important = bug(2, "important", 98, &[]);
+        let both = suggest(&[old.clone(), important.clone()]);
+        assert_eq!(both.days, 5);
+        assert_eq!(
+            both.reason,
+            "only release-critical and important bugs (#2 is important)"
+        );
+        let normal = bug(3, "normal", 98, &[]);
+        let all = suggest(&[old.clone(), important, normal]);
+        assert_eq!(all.days, 15);
+        assert_eq!(all.reason, "other NMUs (#3 is normal)");
+        let new = suggest(&[old, bug(4, "grave", 7, &[])]);
+        assert_eq!(new.days, 5);
+        assert!(new.reason.contains("#4 was reported 7 days ago"), "{new:?}");
+        assert_eq!(suggest(&[bug(5, "critical", 8, &[])]).days, 0);
+    }
+
+    #[test]
+    fn a_recent_reply_or_an_unread_log_rules_out_no_delay() {
+        // The reporter's and the uploader's own messages don't count,
+        // from another address either.
+        let own = [
+            (98, "A Reporter <reporter@example.org>"),
+            (3, "A Reporter <other@example.net>"),
+            (1, "An Uploader <other@example.com>"),
+        ];
+        let own = suggest(&[bug(1145454, "serious", 98, &own)]);
+        assert_eq!(own.days, 0);
+        assert_eq!(
+            own.evidence,
+            ["#1145454: serious, reported 98 days ago, no reply from anyone else"]
+        );
+        // A maintainer, from an address debian/control doesn't have.
+        let maintainer = suggest(&[bug(1, "serious", 98, &[(1, "Nick Black <n@example.org>")])]);
+        assert_eq!(maintainer.days, 2);
+        assert_eq!(
+            maintainer.reason,
+            "only release-critical bugs older than 7 days (Nick Black wrote to #1 1 day ago)"
+        );
+        assert!(
+            maintainer.evidence[0].ends_with("from Nick Black, a maintainer"),
+            "{maintainer:?}"
+        );
+        // Someone else may be a member of the team; a reply over a week
+        // old no longer counts.
+        let other = suggest(&[bug(1, "serious", 98, &[(7, "X <x@y>")])]);
+        assert_eq!(other.days, 2);
+        let old = suggest(&[bug(1, "serious", 98, &[(8, "X <x@y>")])]);
+        assert_eq!(old.days, 0);
+        assert!(old.evidence[0].ends_with("last reply 8 days ago from X"));
+        let mut unread = bug(1, "serious", 98, &[]);
+        unread.messages = None;
+        let unread = suggest(&[unread]);
+        assert_eq!(unread.days, 2);
+        assert!(unread.evidence[0].ends_with("log not read"));
+        let mut pending = bug(1, "serious", 98, &[]);
+        pending.tags = vec!["pending".to_string()];
+        assert_eq!(suggest(&[pending]).days, 2);
+        let mut done = bug(1, "serious", 98, &[]);
+        done.done = true;
+        assert_eq!(suggest(&[done]).days, 2);
+    }
+
+    #[test]
+    fn a_reply_to_a_merged_bug_names_that_bug() {
+        let mut merged = bug(1, "serious", 98, &[(1, "X <x@y>")]);
+        merged.messages.as_mut().unwrap()[0].bug = 2;
+        let mut report = merged.clone();
+        report.messages.as_mut().unwrap()[0].report = true;
+        let report = suggest(&[report]);
+        assert_eq!(report.days, 2);
+        assert!(report.reason.contains("X reported #2 1 day ago"));
+        assert!(
+            report.evidence[0].ends_with("from X, reporting #2, merged with it"),
+            "{report:?}"
+        );
+        let merged = suggest(&[merged]);
+        assert_eq!(merged.days, 2);
+        assert!(merged.reason.contains("X wrote to #2 1 day ago"));
+        assert!(
+            merged.evidence[0].ends_with("last reply 1 day ago from X, to #2, merged with it"),
+            "{merged:?}"
+        );
+    }
+
+    #[test]
+    fn a_reporter_who_maintains_the_package_counts_as_active() {
+        let mut reported = bug(1, "serious", 98, &[(2, "Nick Black <n@example.org>")]);
+        reported.submitter = people("Nick Black <nick@example.org>").remove(0);
+        assert_eq!(suggest(&[reported.clone()]).days, 2);
+        // Their name encoded in the message, from the address they
+        // reported it from.
+        let encoded = "=?UTF-8?B?TmljayBCbGFjaw==?= <nick@example.org>";
+        let messages = reported.messages.as_mut().unwrap();
+        messages[0].from = people(encoded).remove(0);
+        assert_eq!(suggest(&[reported]).days, 2);
+    }
+
+    #[test]
+    fn a_bug_the_tracker_did_not_report_gets_no_suggestion() {
+        let text = changelog("1.25-1.1", "Non-maintainer upload.", "M <m@x>");
+        let nmu = detect(&text, CONTROL).unwrap();
+        let another = bug(1, "serious", 98, &[]);
+        assert_eq!(suggest_delay(&nmu, &[another], NOW), None);
+        assert_eq!(ago(3600), "less than a day ago");
+    }
+
     #[test]
     fn someone_outside_maintainer_and_uploaders_makes_an_nmu() {
         let text = changelog(
@@ -497,7 +780,7 @@ Maintainer: Not The Source <other@example.org>
             "Michel Lind <michel@michel-slm.name>",
         );
         let nmu = detect(&text, CONTROL).unwrap();
-        assert_eq!(nmu.signer, "michel@michel-slm.name");
+        assert_eq!(nmu.signer.address, "michel@michel-slm.name");
         assert_eq!(nmu.closes, [1145454]);
         assert!(nmu.problems.is_empty(), "{:?}", nmu.problems);
     }

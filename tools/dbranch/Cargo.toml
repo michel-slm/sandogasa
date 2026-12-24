@@ -16,6 +16,7 @@ dist = true
 [dependencies]
 anstream = { workspace = true }
 anstyle = { workspace = true }
+chrono = { workspace = true }
 clap = { workspace = true }
 # No `tls` feature: dbranch shells out to the Debian tools and makes
 # no HTTP requests. Shedding ring's C and assembly with it is what

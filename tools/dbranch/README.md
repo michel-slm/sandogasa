@@ -851,8 +851,22 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   `--delayed <days>` sends the upload to the archive's DELAYED queue
   (`dput --delayed <days>`, 0 to 15), and `--delayed none` uploads with no
   delay. An NMU without either asks at a terminal and is refused
-  otherwise. `--delayed` works for a maintainer's upload too, and only
-  with an upload to the archive.
+  otherwise.
+
+  To help choose, it prints the delay the Developer's Reference
+  recommends ("When and how to do an NMU": 0, 2, 5 or 15 days) for the
+  bugs the entry closes, with each bug's severity and age and who last
+  replied to it, read from the bug tracker (`bts status`, and `curl` of
+  the bugs' logs). It recommends 0 days only for release-critical bugs
+  over a week old that are open, aren't tagged pending, and that nobody
+  but the reporter and you wrote to in the last 7 days, bugs merged with
+  them included; it can't see a fix in progress elsewhere. The lookups
+  are given up after 30 and 60 seconds. Where `--delayed` differs, it
+  offers the recommendation instead; Enter picks the longer of the two.
+  With `--yes` or no terminal, it notes the difference and keeps
+  `--delayed`. `--explain` lists all four recommendations. `--delayed`
+  works for a maintainer's upload too, and only with an upload to the
+  archive.
 
   After an NMU's upload to the archive, `update` does the bookkeeping
   that follows from it, right after the upload, or on its own with the

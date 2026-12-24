@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH dbranch 1 2026-12-23 "sandogasa 0.29.1" "Sandogasa Manual"
+.TH dbranch 1 2026-12-24 "sandogasa 0.29.1" "Sandogasa Manual"
 .SH NAME
 dbranch \- Propagate a Debian package across its Ubuntu PPA and Debian branches
 .SH SYNOPSIS
@@ -430,7 +430,9 @@ for DAYS (0 to 15) with dput \-\-delayed DAYS, or upload with no delay with
 none. A delay of 0 still goes through the queue. A non\-maintainer
 upload (one signed by someone outside Maintainer and Uploaders) needs
 this flag unless the run can ask at a terminal, so an NMU never goes
-out with no delay by accident.
+out with no delay by accident. The run prints the delay the
+Developer\*(Aqs Reference recommends for the bugs it closes, and offers it
+where DAYS differs.
 .TP
 \fB\-\-upload\-target\fR \fI<TARGET>\fR
 Upload stage: dput target (default: dput\*(Aqs own; e.g. mentors)

@@ -592,7 +592,9 @@ for DAYS (0 to 15) with dput --delayed DAYS, or upload with no delay with
 none. A delay of 0 still goes through the queue. A non-maintainer
 upload (one signed by someone outside Maintainer and Uploaders) needs
 this flag unless the run can ask at a terminal, so an NMU never goes
-out with no delay by accident."
+out with no delay by accident. The run prints the delay the
+Developer's Reference recommends for the bugs it closes, and offers it
+where DAYS differs."
         )]
         delayed: Option<dbranch::nmu::Delay>,
 

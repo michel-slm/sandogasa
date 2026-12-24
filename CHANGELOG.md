@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### dbranch recommends how long an NMU should wait in DELAYED
+
+`dbranch update --stage upload` asked how long a non-maintainer upload
+should wait in the DELAYED queue, and left looking up the bug's age,
+severity and replies, and the Developer's Reference's rules, to the
+packager. It now prints the delay the reference recommends (0, 2, 5 or
+15 days) for the bugs the upload closes, with what decided it, and
+marks it in the question. Where `--delayed` differs, it offers the
+recommendation instead, and Enter picks the longer of the two; with
+`--yes` or no terminal, the difference is noted and `--delayed` kept.
+
+For an NMU to the archive this adds two read-only queries to the bug
+tracker, `bts status` and a `curl` of the bugs' logs (Refs #325).
+
 ### dbranch reads gbp's settings from every file and section gbp does
 
 With `upstream-tag = v%(version)s` in `.git/gbp.conf`, or in the

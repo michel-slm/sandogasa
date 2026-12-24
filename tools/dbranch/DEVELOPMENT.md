@@ -794,6 +794,33 @@ the upload is in DELAYED.
   rather than a `--no-delay`, so the two can't contradict each other,
   and 0 stays what dput means by it: the DELAYED queue with no wait,
   which differs from no delay.
+- **The recommended delay is offered, not applied** (#325):
+  `nmu::suggest_delay` picks a row of the reference's table from what
+  `bts.rs` reads of the closed bugs, and the prompt marks it. A
+  `--delayed` that differs either way is confirmed. Enter picks the
+  longer delay, not always the recommendation: an upload can be
+  rescheduled to a shorter queue, but not called back from the archive.
+  - Severity, age, tags and reporter come from one `bts status` for all
+    the bugs; it has no record of who replied. The logs come from
+    `bugreport.cgi?mbox=yes`, all in one `curl`, which prints a marker
+    line after each (`-w`) with that transfer's exit code. curl's own
+    exit status is the last transfer's, and a log cut short lacks its
+    newest messages, so it counts as not read. A mail can forge that
+    line, so unless there is one per log, none counts as read.
+  - 0 days needs "no maintainer activity" and "no indication that a fix
+    is in progress". A log shows neither for certain: a team's members
+    aren't in `debian/control`, and maintainers write from other
+    addresses (libtool's, on #1118477). So any message in the last 7
+    days from someone other than the reporter and the signer rules it
+    out, people are matched by name as well as address, and a log that
+    can't be read counts as recent activity. So do the archive's mail
+    about an upload, and a reply to a merged bug (`mergedwith`) or its
+    report, and a closed bug rules 0 days out. What a maintainer sends to
+    `control@` alone isn't in the log.
+  - Names in a log are whatever a sender put there: `Person`'s
+    `Display` drops control characters, so print one only through it.
+  - Both queries run under `timeout`: curl's `--max-time` is per log,
+    and `bts` has no limit of its own.
 - **Settled before the work**: `--delayed` with mentors, a PPA or
   Debusine, which have no DELAYED queue, fails before any stage runs,
   and `--delayed` without the upload stage gets a warning. The NMU
@@ -861,8 +888,8 @@ the upload is in DELAYED.
   1.53. Asking `glab mr note create --help` would not tell: an older
   glab reads `create` as a merge request and prints `mr note`'s help. Neither step failing undoes the upload,
   so a failed query, a mail client that won't open, or any error in
-  them is a warning, and the run's exit status stays the upload's. Sending the nmudiff and a delay
-  suggested from the bug's severity and age are still #325.
+  them is a warning, and the run's exit status stays the upload's.
+  Sending the nmudiff is still #325.
 - **The `dcut` commands are printed, never run**: whether to cancel or
   reschedule is settled with the maintainer, days after the run, and
   only the uploader can do it (Developer's Reference, "Using the

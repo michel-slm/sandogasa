@@ -111,7 +111,9 @@ fn stubs(state: &Path) -> tempfile::TempDir {
             format!(
                 "[ -e {state}/bts-fail ] && exit 2\n\
                  t='{TAGS}'; [ -e {tags} ] && read -r t < {tags}\n\
-                 printf 'bug_num\\t1145454\\ntags\\t%s\\n' \"$t\""
+                 s=serious; [ -e {state}/severity ] && read -r s < {state}/severity\n\
+                 printf 'bug_num\\t1145454\\nseverity\\t%s\\ndate\\t1787653024\\n\
+                 tags\\t%s\\noriginator\\tR <r@example.org>\\n' \"$s\" \"$t\""
             ),
         ),
         (
@@ -134,12 +136,19 @@ fn stubs(state: &Path) -> tempfile::TempDir {
             ),
         ),
         ("xdg-email", format!("echo \"xdg-email $*\" >> {calls}")),
+        // The bug's log, with the reporter's message alone; else
         // ftp-master's deferred status: libdeflate 1.25-1.1 in the
         // queue, unless a test empties it or makes the fetch fail.
         (
             "curl",
             format!(
-                "[ -e {state}/curl-fail ] && exit 7\n\
+                "case \"$*\" in *bugreport.cgi*)\n\
+                 [ -e {state}/log-timeout ] && exit 124\n\
+                 [ -e {state}/log-fail ] && {{ printf '\\n-- end of bug log, curl exit 22\\n'; exit 22; }}\n\
+                 printf 'From r@example.org Tue Aug 25 10:15:28 2026\\n\
+                 From: R <r@example.org>\\n\\nIt fails.\\n\\n-- end of bug log, curl exit 0\\n'\n\
+                 exit 0 ;; esac\n\
+                 [ -e {state}/curl-fail ] && exit 7\n\
                  [ -e {state}/queue-empty ] && exit 0\n\
                  printf 'Changes-file: libdeflate_1.25-1.1_source.changes\\n\
                  Delayed-Until: 2026-12-03 11:53:05\\nDelay-Remaining: 1 days 23:57\\n\
@@ -168,7 +177,9 @@ fn stubs(state: &Path) -> tempfile::TempDir {
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
         std::fs::set_permissions(dir.path().join("curl"), mode).unwrap();
     }
-    std::os::unix::fs::symlink(which("git"), dir.path().join("git")).unwrap();
+    for tool in ["git", "timeout"] {
+        std::os::unix::fs::symlink(which(tool), dir.path().join(tool)).unwrap();
+    }
     dir
 }
 
@@ -620,4 +631,86 @@ fn an_nmu_closing_no_bug_still_gets_the_cancel_command() {
         "{out}"
     );
     assert!(calls.contains("glab mr note create 7"), "{calls}");
+}
+
+#[test]
+fn the_recommended_delay_is_shown_with_what_it_rests_on() {
+    let dir = nmu();
+    let (ok, out, calls) = upload(&dir, &["--upload-target", "ftp-master"]);
+    assert!(!ok);
+    assert!(out.contains("recommends a delay of 0 days:"), "{out}");
+    assert!(out.contains("#1145454: serious, reported "), "{out}");
+    assert!(out.contains("no reply from anyone else"), "{out}");
+    assert!(out.contains("for a fix in progress"), "{out}");
+    assert!(out.contains("DELAYED queue (0 days recommended)"), "{out}");
+    assert!(!out.contains("Its recommendations, by"), "{out}");
+    assert!(calls.is_empty(), "{calls}");
+
+    // The log can't be read: not taken for a silent maintainer.
+    std::fs::write(dir.path().join("log-fail"), "").unwrap();
+    let (_, out, _) = upload(&dir, &["--upload-target", "ftp-master"]);
+    assert!(out.contains("warning: curl failed (exit 22)"), "{out}");
+    assert!(out.contains("recommends a delay of 2 days:"), "{out}");
+    assert!(
+        out.contains("the log of #1145454 could not be read"),
+        "{out}"
+    );
+
+    std::fs::write(dir.path().join("log-timeout"), "").unwrap();
+    let (_, out, _) = upload(&dir, &["--upload-target", "ftp-master"]);
+    assert!(out.contains("curl gave no answer in 60 seconds"), "{out}");
+    assert!(out.contains("recommends a delay of 2 days:"), "{out}");
+
+    // Nothing known of the bug: no suggestion, and the same refusal.
+    std::fs::write(dir.path().join("bts-fail"), "").unwrap();
+    let (ok, out, _) = upload(&dir, &["--upload-target", "ftp-master"]);
+    assert!(!ok);
+    assert!(out.contains("no delay suggested"), "{out}");
+    assert!(out.contains("for the DELAYED queue, or"), "{out}");
+}
+
+#[test]
+fn without_a_terminal_a_delay_other_than_recommended_is_noted_and_kept() {
+    let dir = nmu();
+    std::fs::write(dir.path().join("severity"), "important\n").unwrap();
+    for (delay, differs) in [
+        ("2", Some("shorter")),
+        ("none", Some("shorter")),
+        ("5", None),
+        ("10", Some("longer")),
+    ] {
+        let (ok, out, calls) = upload(&dir, &["--upload-target", "ftp-master", "--delayed", delay]);
+        assert!(ok, "{out}");
+        let note = |how| format!("note: --delayed {delay} is {how} than the recommended 5 days");
+        match differs {
+            Some(how) => assert!(out.contains(&note(how)), "{out}"),
+            None => assert!(!out.contains("than the recommended"), "{out}"),
+        }
+        let last = calls.lines().last().unwrap_or_default().to_string();
+        assert_eq!(
+            last.contains(&format!("--delayed {delay} ")),
+            delay != "none",
+            "{calls}"
+        );
+    }
+}
+
+#[test]
+fn explain_shows_the_queries_and_every_recommendation() {
+    let dir = nmu();
+    let args = ["--upload-target", "ftp-master", "--explain"];
+    let (_, out, _) = upload(&dir, &args);
+    assert!(
+        out.contains("$ timeout 30 bts status 1145454 fields:bug_num,severity,"),
+        "{out}"
+    );
+    assert!(out.contains("bugreport.cgi?mbox=yes;bug=1145454"), "{out}");
+    assert!(out.contains("15 days: other NMUs"), "{out}");
+    // A dry run shows them and asks the tracker nothing.
+    std::fs::write(dir.path().join("bts-fail"), "").unwrap();
+    let (ok, out, _) = upload(&dir, &["--upload-target", "ftp-master", "--dry-run"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("bugreport.cgi?mbox=yes;bug=1145454"), "{out}");
+    assert!(!out.contains("recommends"), "{out}");
+    assert!(!out.contains("failed"), "{out}");
 }

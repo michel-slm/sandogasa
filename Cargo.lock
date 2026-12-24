@@ -390,6 +390,7 @@ version = "0.29.1"
 dependencies = [
  "anstream",
  "anstyle",
+ "chrono",
  "clap",
  "dirs",
  "sandogasa-build",

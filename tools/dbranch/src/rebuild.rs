@@ -3468,7 +3468,7 @@ fn nmu_delay(
     println!(
         "{package} {version} is a non-maintainer upload: {} is not in Maintainer \
          or Uploaders",
-        nmu.signer
+        nmu.signer.address
     );
     for problem in &nmu.problems {
         eprintln!("warning: {problem}");
@@ -3476,8 +3476,23 @@ fn nmu_delay(
     if !archive {
         return Ok((Some(nmu), Delay::None));
     }
+    let suggestion = match opts.stages.upload {
+        true => suggested_delay(ui, repo, &nmu),
+        false => None,
+    };
+    let recommended = suggestion.as_ref().map(|s| s.days);
     let delay = match opts.delayed {
-        Some(delay) => delay,
+        Some(delay) => {
+            let can_ask = !opts.assume_yes && std::io::IsTerminal::is_terminal(&std::io::stdin());
+            let ask = |question: &str, default: bool| match default {
+                true => ui.confirm(question),
+                false => ui.confirm_default_no(question),
+            };
+            match recommended {
+                Some(days) => settle_delay(delay, days, can_ask.then_some(&ask)),
+                None => delay,
+            }
+        }
         None if ui.dry_run => {
             eprintln!(
                 "note: a real run asks how long the NMU waits in DELAYED; pass \
@@ -3486,10 +3501,13 @@ fn nmu_delay(
             Delay::None
         }
         None if opts.assume_yes || !std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
+            let hint = recommended
+                .map(|days| format!(" ({} recommended)", days_of(days)))
+                .unwrap_or_default();
             return Err(match opts.stages.upload {
                 true => format!(
                     "{package} {version} is a non-maintainer upload: pass --delayed \
-                     <DAYS> for the DELAYED queue, or --delayed none to upload with no \
+                     <DAYS> for the DELAYED queue{hint}, or --delayed none to upload with no \
                      delay"
                 ),
                 false => format!(
@@ -3510,6 +3528,9 @@ fn nmu_delay(
             let labels: Vec<String> = choices
                 .iter()
                 .map(|d| match d {
+                    Delay::Days(days) if recommended == Some(*days) => {
+                        format!("DELAYED/{days} (recommended)")
+                    }
                     Delay::Days(days) => format!("DELAYED/{days}"),
                     Delay::None => "no delay".to_string(),
                 })
@@ -3528,6 +3549,138 @@ fn nmu_delay(
         }
     };
     Ok((Some(nmu), delay))
+}
+
+/// Asks a yes/no question, given the answer Enter stands for.
+type Ask<'a> = dyn Fn(&str, bool) -> bool + 'a;
+
+/// Compare a `--delayed` with the recommended days, and where they
+/// differ offer the recommendation instead with `ask` (a question and
+/// its default), or without one say so and keep the flag's.
+///
+/// Enter picks the longer of the two: an upload can be moved to a
+/// shorter queue later, but not called back from the archive.
+fn settle_delay(given: crate::nmu::Delay, recommended: u8, ask: Option<&Ask>) -> crate::nmu::Delay {
+    use crate::nmu::Delay;
+    // No delay at all is as short as the reference's 0 days.
+    let (days, flag) = match given {
+        Delay::Days(days) => (days, days.to_string()),
+        Delay::None => (0, "none".to_string()),
+    };
+    if days == recommended {
+        return given;
+    }
+    let shorter = days < recommended;
+    let differs = format!(
+        "--delayed {flag} is {} than the recommended {}",
+        if shorter { "shorter" } else { "longer" },
+        days_of(recommended)
+    );
+    match ask {
+        None => {
+            eprintln!("note: {differs}; going ahead with it");
+            given
+        }
+        Some(ask) => {
+            let question = format!("{differs}. Use DELAYED/{recommended} instead?");
+            match ask(&question, shorter) {
+                true => Delay::Days(recommended),
+                false => given,
+            }
+        }
+    }
+}
+
+/// Look up the bugs an NMU closes, and print the delay the Developer's
+/// Reference recommends for them with what it rests on. The packager
+/// decides; a query that can't run or fails only means no suggestion.
+fn suggested_delay(ui: &Ui, repo: &Path, nmu: &crate::nmu::Nmu) -> Option<crate::nmu::Suggestion> {
+    let mut bugs = Vec::new();
+    if !nmu.closes.is_empty() {
+        ui.step("Look up the bugs the NMU closes, to see which delay is recommended");
+        status_line(ui, "Looking up the bugs the NMU closes ...");
+        let status = bug_query(ui, repo, 30, crate::bts::status_argv(&nmu.closes))?;
+        bugs = crate::bts::parse_status(&status);
+        // A dry run has no answer to name the merged bugs from.
+        let numbers = match ui.dry_run {
+            true => nmu.closes.clone(),
+            false => crate::bts::logs_needed(&bugs),
+        };
+        if !numbers.is_empty() {
+            let logs = bug_query(ui, repo, 60, crate::bts::logs_argv(&numbers)).unwrap_or_default();
+            crate::bts::add_logs(&mut bugs, &numbers, &logs);
+        }
+    }
+    if ui.dry_run {
+        return None;
+    }
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let Some(suggestion) = crate::nmu::suggest_delay(nmu, &bugs, now) else {
+        eprintln!("note: bts status did not report every bug the NMU closes; no delay suggested");
+        return None;
+    };
+    println!(
+        "The Developer's Reference (\"When and how to do an NMU\") recommends a delay of {}:",
+        days_of(suggestion.days)
+    );
+    println!("  {}", suggestion.reason);
+    for line in &suggestion.evidence {
+        println!("  {line}");
+    }
+    if suggestion.days == 0 {
+        println!(
+            "  Check the bugs and the packaging repository for a fix in progress: dbranch \
+             can't tell."
+        );
+    }
+    if ui.explain {
+        println!("  Its recommendations, by what the upload fixes:");
+        for (days, rule) in crate::nmu::RECOMMENDED_DELAYS {
+            println!("    {}: {rule}", days_of(days));
+        }
+    }
+    Some(suggestion)
+}
+
+/// A number of days, in words.
+fn days_of(days: u8) -> String {
+    format!("{days} day{}", if days == 1 { "" } else { "s" })
+}
+
+/// Run one read-only query about bugs, shown first when narrating, and
+/// return its output: what there is of it when it fails, with a
+/// warning, and nothing when it runs out of time, partway through.
+/// `None` when it can't be run. It gets `seconds` in all, so a
+/// slow tracker doesn't hold up an upload that can do without it.
+fn bug_query(ui: &Ui, repo: &Path, seconds: u32, query: Vec<String>) -> Option<String> {
+    let tool = query[0].clone();
+    let mut argv = vec!["timeout".to_string(), seconds.to_string()];
+    argv.extend(query);
+    ui.show_command(&argv);
+    if ui.dry_run {
+        return Some(String::new());
+    }
+    ui.pause_if_explain();
+    match ui.run_query(&argv, repo) {
+        Ok((0, out, _)) => Some(out),
+        Ok((code, out, _)) => {
+            // timeout's own exit statuses: out of time, and no such
+            // command.
+            let why = match code {
+                124 => format!("gave no answer in {seconds} seconds"),
+                127 => "was not found".to_string(),
+                _ => format!("failed (exit {code})"),
+            };
+            eprintln!("warning: {tool} {why}");
+            Some(if code == 124 { String::new() } else { out })
+        }
+        Err(e) => {
+            eprintln!("warning: {tool} could not be run ({e})");
+            None
+        }
+    }
 }
 
 /// After an NMU's upload, the bookkeeping that follows from it: tell
@@ -7268,6 +7421,40 @@ E: damo: an-error\n";
         // Something besides debian/files: dh clean, as before.
         std::fs::write(dir.path().join("stray"), "").unwrap();
         tag_stage(&ui_dry(), dir.path(), "origin", false).unwrap();
+    }
+
+    #[test]
+    fn a_delay_other_than_recommended_is_asked_about() {
+        use crate::nmu::Delay;
+        let asked = std::cell::RefCell::new(Vec::new());
+        let settle = |given, recommended, answer: Option<bool>| {
+            asked.borrow_mut().clear();
+            let ask = |question: &str, default: bool| {
+                asked.borrow_mut().push((question.to_string(), default));
+                // `None` is Enter.
+                answer.unwrap_or(default)
+            };
+            settle_delay(given, recommended, Some(&ask))
+        };
+        // Shorter: Enter takes the recommendation.
+        assert_eq!(settle(Delay::Days(2), 5, None), Delay::Days(5));
+        assert_eq!(
+            asked.borrow()[0].0,
+            "--delayed 2 is shorter than the recommended 5 days. Use DELAYED/5 instead?"
+        );
+        assert_eq!(settle(Delay::Days(2), 5, Some(false)), Delay::Days(2));
+        assert_eq!(settle(Delay::None, 2, None), Delay::Days(2));
+        assert_eq!(settle(Delay::None, 2, Some(false)), Delay::None);
+        // Longer: Enter keeps the flag's.
+        assert_eq!(settle(Delay::Days(10), 2, None), Delay::Days(10));
+        assert!(asked.borrow()[0].0.contains("10 is longer than"));
+        assert_eq!(settle(Delay::Days(10), 2, Some(true)), Delay::Days(2));
+        // The same, or as short: nothing to ask.
+        assert_eq!(settle(Delay::Days(5), 5, None), Delay::Days(5));
+        assert_eq!(settle(Delay::None, 0, None), Delay::None);
+        assert!(asked.borrow().is_empty());
+        // Nobody to ask: the flag's.
+        assert_eq!(settle_delay(Delay::Days(2), 5, None), Delay::Days(2));
     }
 
     #[test]
