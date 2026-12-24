@@ -3537,8 +3537,8 @@ fn nmu_followup(
     // The bug is told only once ftp-master lists the upload. DELAYED/0
     // is processed at the next queue run, usually before it is listed.
     if let crate::nmu::Delay::Days(days) = delay
-        && !nmu.closes.is_empty()
         && (days == 0 || in_deferred_queue(ui, repo, &package, &version)?)
+        && !nmu.closes.is_empty()
     {
         let pending = pending_bugs(ui, repo, &nmu.closes)?;
         for bug in &pending {
@@ -3555,7 +3555,8 @@ fn nmu_followup(
 }
 
 /// Whether ftp-master lists the upload in its DELAYED queue, which is
-/// what the bug mail and the merge request note announce. Not listed
+/// what the bug mail and the merge request note announce. When it does,
+/// also print the commands that cancel or reschedule it. Not listed
 /// means not there yet (the list lags an upload made moments ago) or
 /// already processed, so the bug mail waits for a later `--stage
 /// notify`. When the list can't be fetched, the answer is unknown and
@@ -3580,7 +3581,13 @@ fn in_deferred_queue(
         return Ok(true);
     }
     ui.pause_if_explain();
-    let (code, out, _) = ui.run_query(&argv, repo)?;
+    let (code, out, _) = match ui.run_query(&argv, repo) {
+        Ok(result) => result,
+        Err(e) => {
+            eprintln!("warning: fetching the DELAYED queue failed ({e}); going ahead without it");
+            return Ok(true);
+        }
+    };
     if code != 0 {
         eprintln!(
             "warning: fetching the DELAYED queue failed (exit {code}); going ahead without it"
@@ -3593,17 +3600,49 @@ fn in_deferred_queue(
                 "{package} {version} is in the DELAYED queue until {}",
                 entry.until
             );
+            print_dcut_commands(&entry.changes);
             Ok(true)
         }
         None => {
             eprintln!(
                 "{package} {version} is not in ftp-master's DELAYED queue: not listed yet, \
-                 or already processed. The bug mail waits; run --stage notify once it is \
-                 listed (once processed, the upload's Closes: has told the bug)."
+                 or already processed. Once it is listed, run --stage notify to mail the \
+                 bugs it closes and get the dcut commands that cancel or reschedule it \
+                 (once processed, the upload's Closes: has told the bugs)."
             );
             Ok(false)
         }
     }
+}
+
+/// Print the commands for the maintainer's possible answers to an NMU
+/// waiting in DELAYED, which only its uploader can run: cancel it, or
+/// move it to another queue. In the syntax of the `dcut` installed, or
+/// `dput`'s, the one the Developer's Reference shows, when there is none.
+fn print_dcut_commands(changes: &str) {
+    if changes.is_empty() {
+        return;
+    }
+    let script = std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("dcut"))
+                .find(|p| p.is_file())
+        })
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let dcut = crate::nmu::dcut_flavor(&script);
+    println!("If the maintainer asks you to cancel it:");
+    println!("    {}", crate::nmu::dcut_cancel(dcut, changes));
+    println!(
+        "or to change its delay (0 to {} days):",
+        crate::nmu::MAX_DELAY
+    );
+    println!("    {}", crate::nmu::dcut_reschedule(dcut, changes));
+    println!(
+        "({} is only needed where dput's default host is another one, as on Ubuntu)",
+        crate::nmu::DELAYED_HOST
+    );
 }
 
 /// Say what a slow query is doing, in a run that doesn't narrate its

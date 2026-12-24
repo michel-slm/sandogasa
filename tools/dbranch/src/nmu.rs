@@ -51,11 +51,29 @@ pub struct Deferred {
     /// `Delay-Remaining` is left out: it stays at what it was when the
     /// upload arrived instead of counting down.
     pub until: String,
+    /// The name of its `.changes` file in the queue (`Changes-file`),
+    /// which `dcut` takes.
+    pub changes: String,
+}
+
+/// Which package's `dcut` is installed: they take a queue command's
+/// arguments differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dcut {
+    /// `dput`'s, taking the archive's own syntax: `cancel <changes>`.
+    Dput,
+    /// `dput-ng`'s, taking options: `cancel -f <changes>`.
+    DputNg,
 }
 
 /// ftp-master's machine-readable list of the uploads in the DELAYED
 /// queue, the one the deferred uploads page links to.
 pub const DEFERRED_STATUS_URL: &str = "https://ftp-master.debian.org/deferred/status";
+
+/// The dput host whose DELAYED queue `dbranch` follows up. The `dcut`
+/// commands name it although it is dput's own default: `--stage notify`
+/// may run where the default is another queue, as on Ubuntu.
+pub const DELAYED_HOST: &str = "ftp-master";
 
 /// The longest delay the DELAYED queue offers.
 pub const MAX_DELAY: u8 = 15;
@@ -141,10 +159,40 @@ pub fn deferred_entry(status: &str, package: &str, version: &str) -> Option<Defe
         {
             return Some(Deferred {
                 until: field("Delayed-Until").unwrap_or_default(),
+                changes: field("Changes-file").unwrap_or_default(),
             });
         }
     }
     None
+}
+
+/// Which `dcut` a script is, from its text. Running it to ask is not
+/// safe: `dput-ng`'s reads `--version` as an upload with no command.
+pub fn dcut_flavor(script: &str) -> Dcut {
+    match script.contains("import dput.command") {
+        true => Dcut::DputNg,
+        false => Dcut::Dput,
+    }
+}
+
+/// `dcut ftp-master cancel <changes>` — remove an upload from the
+/// DELAYED queue.
+pub fn dcut_cancel(dcut: Dcut, changes: &str) -> String {
+    let command = match dcut {
+        Dcut::Dput => format!("cancel {changes}"),
+        Dcut::DputNg => format!("cancel -f {changes}"),
+    };
+    format!("dcut {DELAYED_HOST} {command}")
+}
+
+/// `dcut ftp-master reschedule <changes> <DAYS>-day` — move an upload
+/// to another DELAYED queue, with the days left to fill in.
+pub fn dcut_reschedule(dcut: Dcut, changes: &str) -> String {
+    let command = match dcut {
+        Dcut::Dput => format!("reschedule {changes} <DAYS>-day"),
+        Dcut::DputNg => format!("reschedule -f {changes} -d <DAYS>"),
+    };
+    format!("dcut {DELAYED_HOST} {command}")
 }
 
 /// `bts status <bugs> fields:bug_num,tags` — the closed bugs' tags in
@@ -406,6 +454,31 @@ Maintainer: Not The Source <other@example.org>
     }
 
     #[test]
+    fn each_dcut_gets_its_own_syntax() {
+        // The scripts' imports, from dput 1.2.7 and dput-ng 1.48.
+        let dput = dcut_flavor("import re\nimport sys\nfrom dput.dcut import dcut\n");
+        let ng = dcut_flavor("import dput.core\nimport dput.command\n");
+        assert_eq!((dput, ng), (Dcut::Dput, Dcut::DputNg));
+        let changes = "foo_1.2-1.1_source.changes";
+        assert_eq!(
+            dcut_cancel(dput, changes),
+            "dcut ftp-master cancel foo_1.2-1.1_source.changes"
+        );
+        assert_eq!(
+            dcut_cancel(ng, changes),
+            "dcut ftp-master cancel -f foo_1.2-1.1_source.changes"
+        );
+        assert_eq!(
+            dcut_reschedule(dput, changes),
+            "dcut ftp-master reschedule foo_1.2-1.1_source.changes <DAYS>-day"
+        );
+        assert_eq!(
+            dcut_reschedule(ng, changes),
+            "dcut ftp-master reschedule -f foo_1.2-1.1_source.changes -d <DAYS>"
+        );
+    }
+
+    #[test]
     fn parse_delay_takes_days_or_none() {
         assert_eq!(parse_delay("2"), Ok(Delay::Days(2)));
         assert_eq!(parse_delay("0"), Ok(Delay::Days(0)));
@@ -515,6 +588,7 @@ Changes:
             deferred_entry(status, "libdeflate", "1.25-1.1"),
             Some(Deferred {
                 until: "2026-12-03 11:53:05".to_string(),
+                changes: "libdeflate_1.25-1.1_source.changes".to_string(),
             })
         );
         assert_eq!(deferred_entry(status, "libdeflate", "1.25-1.2"), None);

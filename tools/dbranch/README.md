@@ -860,7 +860,11 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   checks that ftp-master lists the upload in the queue (`curl` of
   `https://ftp-master.debian.org/deferred/status`); until it does, it
   says so and leaves the mail for a later `--stage notify`. DELAYED/0
-  skips the check, since it is processed at the next queue run.
+  skips the check, since it is processed at the next queue run. Once it
+  is listed, `update` also prints the `dcut` commands that cancel the
+  upload or change its delay, for when the maintainer asks for either;
+  it runs neither. They name the `ftp-master` host, which is only needed
+  where dput's default is another one, as on Ubuntu.
 
   - For a DELAYED upload, it checks the tags of the bugs the entry
     closes (`bts status <bugs> fields:bug_num,tags`), and for each one

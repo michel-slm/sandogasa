@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### dbranch prints how to cancel or reschedule an NMU in DELAYED
+
+After uploading a non-maintainer upload to the DELAYED queue,
+`dbranch update` prepared a mail offering the maintainer to delay it
+further or cancel it, but left finding out how to the packager. The
+command is easy to get wrong: it takes the name of the upload's
+`.changes` file, and `dput` and `dput-ng` ship a `dcut` each, with
+different arguments. Now, once ftp-master lists the upload in the
+queue, the follow-up (also `--stage notify`) prints both commands,
+in the syntax of the `dcut` installed, and says when their `ftp-master`
+host is needed (where dput's default is another one, as on Ubuntu);
+`dbranch` runs neither. An NMU that closes no bug
+now has its place in the queue checked too, for the same commands
+(Refs #325).
+
 ### dbranch update says why the tag stage fetches the remote again
 
 `dbranch update --stage upload,tag` narrated the same step twice,

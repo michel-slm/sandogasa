@@ -153,10 +153,20 @@ fn stubs(state: &Path) -> tempfile::TempDir {
                 .to_string(),
         ),
         ("dput", format!("echo \"dput $*\" >> {calls}")),
+        // dput-ng's, told by its imports without running it.
+        (
+            "dcut",
+            format!("echo \"dcut $*\" >> {calls}\n: import dput.command"),
+        ),
     ];
     for (name, body) in tools {
         let path = dir.path().join(name);
         sandogasa_config::test_support::install_stand_in(&path, &format!("#!/bin/sh\n{body}\n"));
+    }
+    // A curl that is there but can't be started.
+    if Path::new(&format!("{state}/curl-unrunnable")).exists() {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+        std::fs::set_permissions(dir.path().join("curl"), mode).unwrap();
     }
     std::os::unix::fs::symlink(which("git"), dir.path().join("git")).unwrap();
     dir
@@ -464,8 +474,6 @@ fn notify_alone_does_the_follow_up_for_an_earlier_upload() {
             "update",
             "--stage",
             "notify",
-            "--upload-target",
-            "ftp-master",
             "--delayed",
             "2",
             "--yes",
@@ -485,6 +493,13 @@ fn notify_alone_does_the_follow_up_for_an_earlier_upload() {
     assert!(!calls.contains("dput"), "{calls}");
     assert!(text.contains("Send this mail"), "{text}");
     assert!(calls.contains("glab mr note create 7"), "{calls}");
+    // With dput's default host, the archive is named all the same: the
+    // default may be another queue where notify runs.
+    assert!(text.contains("dcut ftp-master cancel -f"), "{text}");
+    assert!(
+        text.contains("(ftp-master is only needed where dput's default host is another one"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -501,16 +516,17 @@ fn notify_waits_until_the_upload_is_in_the_delayed_queue() {
         "{out}"
     );
     assert!(
-        out.contains("run --stage notify once it is listed"),
+        out.contains("Once it is listed, run --stage notify"),
         "{out}"
     );
     assert!(!out.contains("Send this mail"), "{out}");
+    assert!(!out.contains("cancel -f"), "{out}");
     // The merge request note doesn't wait on the queue.
     assert!(calls.contains("glab mr note create 7"), "{calls}");
 
     // Listed: it says until when, and goes ahead.
     std::fs::remove_file(dir.path().join("queue-empty")).unwrap();
-    let (ok, out, _) = upload(
+    let (ok, out, calls) = upload(
         &dir,
         &["--upload-target", "ftp-master", "--delayed", "2", "--yes"],
     );
@@ -520,6 +536,19 @@ fn notify_waits_until_the_upload_is_in_the_delayed_queue() {
         "{out}"
     );
     assert!(out.contains("Send this mail"), "{out}");
+    // And how to take it back, at ftp-master, in the
+    // syntax of the dcut installed, which is not run.
+    assert!(
+        out.contains("    dcut ftp-master cancel -f libdeflate_1.25-1.1_source.changes\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "    dcut ftp-master reschedule -f libdeflate_1.25-1.1_source.changes -d <DAYS>\n"
+        ),
+        "{out}"
+    );
+    assert!(!calls.contains("dcut"), "{calls}");
 
     // Unknown: it warns and goes ahead.
     std::fs::write(dir.path().join("curl-fail"), "").unwrap();
@@ -562,4 +591,33 @@ fn a_merge_request_with_the_note_already_is_not_noted_again() {
         "{out}"
     );
     assert!(!calls.contains("glab mr note"), "{calls}");
+}
+
+#[test]
+fn an_nmu_closing_no_bug_still_gets_the_cancel_command() {
+    let dir = nmu();
+    let changelog = dir.path().join("libdeflate/debian/changelog");
+    let text = std::fs::read_to_string(&changelog).unwrap();
+    std::fs::write(&changelog, text.replace(" (Closes: #1145454)", "")).unwrap();
+    let (ok, out, _) = upload(
+        &dir,
+        &["--upload-target", "ftp-master", "--delayed", "2", "--yes"],
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("dcut ftp-master cancel -f"), "{out}");
+    assert!(!out.contains("Send this mail"), "{out}");
+
+    // A check that can't run doesn't cost it the merge request note.
+    std::fs::write(dir.path().join("curl-unrunnable"), "").unwrap();
+    std::fs::remove_file(dir.path().join("calls")).unwrap();
+    let (ok, out, calls) = upload(
+        &dir,
+        &["--upload-target", "ftp-master", "--delayed", "2", "--yes"],
+    );
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("warning: fetching the DELAYED queue failed ("),
+        "{out}"
+    );
+    assert!(calls.contains("glab mr note create 7"), "{calls}");
 }

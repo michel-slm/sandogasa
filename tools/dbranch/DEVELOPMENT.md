@@ -845,8 +845,25 @@ the upload is in DELAYED.
   1.53. Asking `glab mr note create --help` would not tell: an older
   glab reads `create` as a merge request and prints `mr note`'s help. Neither step failing undoes the upload,
   so a failed query, a mail client that won't open, or any error in
-  them is a warning, and the run's exit status stays the upload's. Sending the nmudiff, a delay
-  suggested from the bug's severity and age, and `dcut` are still #325.
+  them is a warning, and the run's exit status stays the upload's. Sending the nmudiff and a delay
+  suggested from the bug's severity and age are still #325.
+- **The `dcut` commands are printed, never run**: whether to cancel or
+  reschedule is settled with the maintainer, days after the run, and
+  only the uploader can do it (Developer's Reference, "Using the
+  `DELAYED/` queue"). They come with ftp-master's listing, whose
+  `Changes-file` is the name `dcut` takes, and always name
+  `ftp-master`, with a line saying when it is needed: `notify` may run
+  on an Ubuntu host, whose default is Ubuntu's queue. It isn't shown as
+  `[ftp-master]`, so the commands can be pasted as they are.
+  - `dput` and `dput-ng` each ship a `dcut`, with different arguments:
+    `cancel <changes>` and `reschedule <changes> <N>-day` for `dput`,
+    `cancel -f <changes>` and `reschedule -f <changes> -d <N>` for
+    `dput-ng`. `dbranch` tells them apart by reading the script for
+    `dput-ng`'s `import dput.command`.
+  - Never run `dcut` to ask which it is: `dput-ng` 1.48's has no
+    `--version` of its own, takes it as an upload, says "Uploading
+    commands file to ftp.upload.debian.org" and crashes for want of a
+    command.
 
 ### Debusine uploads (`--debusine`)
 
