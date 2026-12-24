@@ -828,19 +828,46 @@ the upload is in DELAYED.
   import, when that stage runs (a dry run, which writes no entry,
   says it judges the one already there), and otherwise before any
   stage that builds on it.
-- **The bug is told by one mail, sent by the person**: the note that
-  the upload waits in DELAYED goes to `<bug>@bugs.debian.org`, which
-  reaches the maintainer and the bug log (debbugs
+- **The bug is told by one mail, sent by the person**: the upload's diff
+  and the note that it waits in DELAYED go to `<bug>@bugs.debian.org`,
+  which reaches the maintainer and the bug log (debbugs
   `html/Developer.html.in`, "Followup messages"), with `Control: tag -1
-  + pending` in the same mail. `bts tag` alone would not do: a `tags`
-  change sent to control@ notifies nobody (`html/server-control.html.in`).
-  `update` opens the mail with `xdg-email` rather than sending it, so it
-  is read and sent from the person's own client, and prints it where
-  there is no desktop session or terminal.
-  - Bugs already tagged pending are skipped, after one `bts status`
-    query for all of them: an nmudiff sent with the upload (`nmudiff
-    --delay N`, which tags pending unless `--no-pending`) has told them
-    already.
+  + patch pending` in the same mail. `bts tag` alone would not do: a
+  `tags` change sent to control@ notifies nobody
+  (`html/server-control.html.in`). `update` opens the mail with
+  `xdg-email` rather than sending it, so it is read and sent from the
+  person's own client, and prints it where there is no desktop session
+  or terminal.
+  - Each bug gets only what it lacks. The diff counts as sent when the
+    entry's signer sent a mail with `nmudiff`'s subject, or a diff named
+    for this version, to the bug or one merged with it, after the
+    changelog entry was signed: someone else's diff of the same version
+    is another change, and so is an earlier try under this version. A closed bug is not told
+    of the delay, and its tags are left alone. A bug tagged pending whose
+    log can't be read gets a note instead of a second mail.
+  - `nmudiff` itself is not run. Without mutt or a working sendmail (as
+    in a container) it can only paste the diff into a `mailto:` body,
+    where Evolution turns tabs into spaces; `xdg-email --attach` keeps
+    the file as it is (checked with Evolution, 2026-12-24). It would also
+    be a second mail, and it needs the replaced version's `.dsc` beside
+    the repository.
+  - That version comes from `debsnap`: the pool drops it soon after the
+    NMU is accepted (libdeflate 1.25-1 was a 404 there by 2026-12-24),
+    and a `.dsc` of that name beside the repository may be a local build,
+    so it is only the fallback for when `debsnap` can't be run or gets no
+    answer. A changelog entry the snapshots lack (`debsnap` says "No
+    matching versions found"; its exit status 2 also covers failed
+    fetches)
+    was not accepted, as when an earlier NMU was cancelled, so the entry
+    before it is tried. One accepted hours ago can be missing too, which
+    makes the diff too long; the mail names the version compared with.
+  - The day comes from the queue's `Delayed-Until`, not the number of
+    days, since `notify` may run days after the upload. Once the upload
+    has left the queue, a closed bug with the archive's "fixed in <package>
+    <version>" mail in its log can still get the diff; any other can't,
+    since the upload may just not be listed yet.
+  - An NMU that closes no bug gets no mail; `nmudiff` would file a new
+    bug for it.
   - `bts reply <bug> , tag + pending` looks like the tool for this and
     isn't, in devscripts 2.26.15: it addresses the reply only to the
     quoted message's author, without the bug's address, and fails
@@ -874,8 +901,8 @@ the upload is in DELAYED.
   alone would also find another fork's MR from a branch of the same
   name (`debian/latest`), so only an MR whose head is `HEAD`, the commit
   uploaded, counts; any other is named and left out.
-- **Neither step repeats itself**: a bug already tagged pending gets no
-  mail, and a merge request whose notes (read through `glab api
+- **Neither step repeats itself**: a bug that has the diff and is tagged
+  pending gets no mail, and a merge request whose notes (read through `glab api
   …/merge_requests/<iid>/notes`, which old and new glab both can call)
   include one starting "Uploaded as a non-maintainer upload of <package>
   <version>" gets no second note, so `notify` can be rerun safely. The JSON is read from glab's stdout alone, since
@@ -889,7 +916,6 @@ the upload is in DELAYED.
   glab reads `create` as a merge request and prints `mr note`'s help. Neither step failing undoes the upload,
   so a failed query, a mail client that won't open, or any error in
   them is a warning, and the run's exit status stays the upload's.
-  Sending the nmudiff is still #325.
 - **The `dcut` commands are printed, never run**: whether to cancel or
   reschedule is settled with the maintainer, days after the run, and
   only the uploader can do it (Developer's Reference, "Using the

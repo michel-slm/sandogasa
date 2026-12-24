@@ -880,13 +880,31 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   it runs neither. They name the `ftp-master` host, which is only needed
   where dput's default is another one, as on Ubuntu.
 
-  - For a DELAYED upload, it checks the tags of the bugs the entry
-    closes (`bts status <bugs> fields:bug_num,tags`), and for each one
-    not yet tagged pending, builds a mail to `<bug>@bugs.debian.org`
-    starting with `Control: tag -1 + pending` and saying how long the
-    upload waits. At a terminal with a desktop session it offers to
-    open the mail with `xdg-email`, so you read and send it from your
-    mail client; otherwise it prints the mail.
+  - It looks up each bug the entry closes (`bts status`, and `curl` of
+    its log) and builds a mail to `<bug>@bugs.debian.org` with what the
+    bug lacks:
+    - the diff of the upload, unless you sent one for this version
+      since signing the entry, by `nmudiff` or with a diff named for the version
+      attached. The mail has `nmudiff`'s subject and `Control: tag -1 +
+      patch`, unless the bug has the tag;
+    - for a DELAYED upload to an open bug not yet tagged pending, the
+      day it reaches the archive, with `Control: tag -1 + pending`.
+
+    A bug that lacks neither gets no mail, so the stage can be run
+    again. At a terminal with a desktop session it offers to open the
+    mail with `xdg-email`, the diff attached, so you read and send it
+    from your mail client; otherwise it prints the mail and the diff's
+    path.
+    An upload no longer in the queue still gets its diff sent to the
+    bugs it closed.
+  - The diff is made with `debdiff`, against the newest earlier version
+    in `debian/changelog` that was in the archive (a cancelled NMU
+    wasn't), fetched from snapshot.debian.org with `debsnap`. It is
+    written beside the repository as `<package>-<version>-nmu.diff`.
+    When `debsnap` fails, the `.dsc` of the version before, beside the
+    repository, is used, unless it was an NMU too, which may have been
+    cancelled. When no diff can be made, a note says why, and only a bug
+    still to be told of the delay gets a mail.
   - It looks for open merge requests whose source branch is the
     current one and whose head is the commit uploaded, in each GitLab project
     the remotes point at (the team's, for an NMU prepared on a fork),
@@ -917,7 +935,7 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   > disable host-key checking — it removes the MITM protection on the
   > upload.
 - **`notify`** (`update` only) — an NMU's bookkeeping on its own, for
-  an upload made earlier or by hand: the DELAYED mail to its bugs and
+  an upload made earlier or by hand: the mail to its bugs and
   the note on its merge request, described under `upload`. It reads
   the upload from the top changelog entry, and takes `--delayed` for
   the queue it went to. **Opt-in** — not part of `all`.

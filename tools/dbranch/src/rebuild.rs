@@ -3598,18 +3598,7 @@ fn suggested_delay(ui: &Ui, repo: &Path, nmu: &crate::nmu::Nmu) -> Option<crate:
     let mut bugs = Vec::new();
     if !nmu.closes.is_empty() {
         ui.step("Look up the bugs the NMU closes, to see which delay is recommended");
-        status_line(ui, "Looking up the bugs the NMU closes ...");
-        let status = bug_query(ui, repo, 30, crate::bts::status_argv(&nmu.closes))?;
-        bugs = crate::bts::parse_status(&status);
-        // A dry run has no answer to name the merged bugs from.
-        let numbers = match ui.dry_run {
-            true => nmu.closes.clone(),
-            false => crate::bts::logs_needed(&bugs),
-        };
-        if !numbers.is_empty() {
-            let logs = bug_query(ui, repo, 60, crate::bts::logs_argv(&numbers)).unwrap_or_default();
-            crate::bts::add_logs(&mut bugs, &numbers, &logs);
-        }
+        bugs = read_bugs(ui, repo, &nmu.closes)?;
     }
     if ui.dry_run {
         return None;
@@ -3642,6 +3631,25 @@ fn suggested_delay(ui: &Ui, repo: &Path, nmu: &crate::nmu::Nmu) -> Option<crate:
         }
     }
     Some(suggestion)
+}
+
+/// The bugs an NMU closes, with their logs, by read-only queries: `None`
+/// when `bts` can't be run. A bug the tracker didn't report is left out,
+/// and one whose log could not be read has no messages.
+fn read_bugs(ui: &Ui, repo: &Path, closes: &[u32]) -> Option<Vec<crate::bts::Bug>> {
+    status_line(ui, "Looking up the bugs the NMU closes ...");
+    let status = bug_query(ui, repo, 30, crate::bts::status_argv(closes))?;
+    let mut bugs = crate::bts::parse_status(&status);
+    // A dry run has no answer to name the merged bugs from.
+    let numbers = match ui.dry_run {
+        true => closes.to_vec(),
+        false => crate::bts::logs_needed(&bugs),
+    };
+    if !numbers.is_empty() {
+        let logs = bug_query(ui, repo, 60, crate::bts::logs_argv(&numbers)).unwrap_or_default();
+        crate::bts::add_logs(&mut bugs, &numbers, &logs);
+    }
+    Some(bugs)
 }
 
 /// A number of days, in words.
@@ -3683,11 +3691,11 @@ fn bug_query(ui: &Ui, repo: &Path, seconds: u32, query: Vec<String>) -> Option<S
     }
 }
 
-/// After an NMU's upload, the bookkeeping that follows from it: tell
-/// each closed bug that the fix waits in DELAYED (and tag it pending),
-/// and note the upload on the merge request the NMU was prepared in.
-/// Neither is sent unasked, and neither failing undoes the upload, so
-/// both warn rather than fail the run.
+/// After an NMU's upload, the bookkeeping that follows from it: send
+/// each closed bug the upload's diff, telling it how long the fix waits
+/// (and tagging it pending), and note the upload on the merge request
+/// the NMU was prepared in. Neither is sent unasked, and neither failing
+/// undoes the upload, so both warn rather than fail the run.
 fn nmu_followup(
     ui: &Ui,
     repo: &Path,
@@ -3696,43 +3704,292 @@ fn nmu_followup(
     delay: crate::nmu::Delay,
     assume_yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::nmu::Delay;
     let (package, version) = top_package_version(repo)?;
     // The bug is told only once ftp-master lists the upload. DELAYED/0
     // is processed at the next queue run, usually before it is listed.
-    if let crate::nmu::Delay::Days(days) = delay
-        && (days == 0 || in_deferred_queue(ui, repo, &package, &version)?)
-        && !nmu.closes.is_empty()
-    {
-        let pending = pending_bugs(ui, repo, &nmu.closes)?;
-        for bug in &pending {
-            println!("#{bug} is tagged pending already; no mail needed");
-        }
-        for bug in nmu.closes.iter().filter(|b| !pending.contains(b)) {
-            let mail = crate::nmu::delayed_mail(*bug, &package, &version, days);
-            tell_bug(ui, repo, &mail, assume_yes)?;
-        }
+    let queue = match delay {
+        Delay::Days(0) | Delay::None => Queue::Unknown,
+        Delay::Days(_) => deferred_queue(ui, repo, &package, &version)?,
+    };
+    if !nmu.closes.is_empty() {
+        tell_bugs(ui, repo, nmu, delay, &queue, assume_yes)?;
     }
     let note = crate::nmu::mr_note(&package, &version, delay, &nmu.closes);
     let prefix = crate::nmu::mr_note_prefix(&package, &version);
     note_merge_requests(ui, repo, branch, &note, &prefix, assume_yes)
 }
 
+/// Offer a mail for each bug the NMU closes that lacks something: the
+/// diff, when none was sent for this version, or the word that the
+/// upload waits in DELAYED, when it is open and not tagged pending.
+///
+/// For an upload absent from the queue, an open bug waits for a later
+/// run, as the upload may not be listed yet. One the upload has closed
+/// can still lack the diff.
+fn tell_bugs(
+    ui: &Ui,
+    repo: &Path,
+    nmu: &crate::nmu::Nmu,
+    delay: crate::nmu::Delay,
+    queue: &Queue,
+    assume_yes: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::nmu::Delay;
+    let (package, version) = top_package_version(repo)?;
+    ui.step("Check which of the bugs the NMU closes have its diff and are tagged pending");
+    let bugs = read_bugs(ui, repo, &nmu.closes).unwrap_or_default();
+    let (delay, until) = match queue {
+        Queue::Absent => (Delay::None, None),
+        Queue::Until(date) => (delay, Some(date.as_str()).filter(|d| !d.is_empty())),
+        Queue::Unknown => (delay, None),
+    };
+    let delayed = matches!(delay, Delay::Days(_));
+    // Each bug to mail, the tags it lacks, whether it is to be told of
+    // the delay, whether it lacks the diff, and the delay to name.
+    let mut mails: Vec<(u32, Vec<&str>, bool, bool, Delay)> = Vec::new();
+    for number in &nmu.closes {
+        let bug = bugs.iter().find(|b| b.number == *number);
+        let tagged = |tag: &str| bug.is_some_and(|b| b.tags.iter().any(|t| t == tag));
+        // A closed bug has its fix in the archive, or needs none.
+        let done = bug.is_some_and(|b| b.done);
+        let log_read = bug.is_some_and(|b| b.messages.is_some());
+        // Something else may have closed it before the upload is listed.
+        let accepted = bug.is_some_and(|b| crate::nmu::accepted(b, &package, &version));
+        // One open again needs more than this upload.
+        let settled = done && (accepted || !log_read);
+        if *queue == Queue::Absent && !settled {
+            continue;
+        }
+        let waits = delayed && !tagged("pending") && !done;
+        // Without the queue's word, a closed bug's fix may be past it.
+        let delay = match (done, queue) {
+            (true, Queue::Unknown) => Delay::None,
+            _ => delay,
+        };
+        let sent = bug.and_then(|b| crate::nmu::diff_sent(nmu, b, &package, &version));
+        if let Some(date) = sent.and_then(|at| chrono::DateTime::from_timestamp(at, 0)) {
+            println!(
+                "#{number} has the diff of {package} {version} already, sent {}",
+                date.format("%Y-%m-%d")
+            );
+            if !waits {
+                continue;
+            }
+        } else if !log_read && !ui.dry_run {
+            eprintln!(
+                "note: check whether #{number} has the diff of {package} {version}: its log \
+                 could not be read"
+            );
+            // It got an earlier mail, most likely.
+            if tagged("pending") || done {
+                continue;
+            }
+        }
+        // A mail to one of several merged bugs covers them all.
+        let merged = |n: &u32| bug.is_some_and(|b| b.merged.contains(n));
+        if let Some((other, ..)) = mails.iter().find(|(n, ..)| merged(n)) {
+            println!("#{number} is merged with #{other}, whose mail covers it");
+            continue;
+        }
+        let mut tags = Vec::new();
+        if sent.is_none() && !tagged("patch") && !done {
+            tags.push("patch");
+        }
+        if waits {
+            tags.push("pending");
+        }
+        mails.push((*number, tags, waits, sent.is_none(), delay));
+    }
+    let diff = match mails.iter().any(|(_, _, _, lacks_diff, _)| *lacks_diff) {
+        // Nothing else depends on it, so an error costs only the diff.
+        true => nmu_diff(ui, repo).map_or_else(
+            |e| {
+                eprintln!(
+                    "note: the diff could not be made ({e}), so no mail has it; --stage \
+                     notify tries again"
+                );
+                None
+            },
+            Some,
+        ),
+        false => None,
+    };
+    for (number, mut tags, waits, lacks_diff, delay) in mails {
+        let diff = diff.as_ref().filter(|_| lacks_diff);
+        if diff.is_none() {
+            // Without the diff, there is only the delay to tell of.
+            if !waits {
+                continue;
+            }
+            tags.retain(|t| *t != "patch");
+        }
+        let mail = crate::nmu::bug_mail(number, &package, &version, delay, until, &tags, diff);
+        tell_bug(ui, repo, &mail, assume_yes)?;
+    }
+    Ok(())
+}
+
+/// Write what the NMU changes to `../<package>-<version>-nmu.diff`,
+/// where `nmudiff` puts it.
+fn nmu_diff(ui: &Ui, repo: &Path) -> Result<crate::nmu::Diff, Box<dyn std::error::Error>> {
+    let changelog = std::fs::read_to_string(repo.join("debian/changelog"))?;
+    let entries = changelog::stanza_headers(&changelog);
+    let Some((new, older)) = entries.split_first() else {
+        return Err("empty debian/changelog".into());
+    };
+    let parent = repo
+        .canonicalize()?
+        .parent()
+        .ok_or("no parent directory")?
+        .to_path_buf();
+    let new_dsc = parent.join(crate::nmu::dsc_name(&new.package, &new.version));
+    let file = parent.join(crate::nmu::diff_name(&new.package, &new.version));
+    ui.step(&format!(
+        "Make the diff of {} {}, to send to the bugs",
+        new.package, new.version
+    ));
+    if !ui.dry_run {
+        if !new_dsc.exists() {
+            return Err(format!("{} is not there", new_dsc.display()).into());
+        }
+        if !sandogasa_cli::tool_exists("debdiff") {
+            return Err("debdiff (devscripts) was not found".into());
+        }
+    }
+    let scratch = tempfile::tempdir()?;
+    let (from, old_dsc) = replaced_dsc(ui, repo, &parent, &scratch.path().join("old"), older)?;
+    let compare = crate::nmu::debdiff_argv(&old_dsc.to_string_lossy(), &new_dsc.to_string_lossy());
+    // Written aside first: a diff made earlier stays until there is a
+    // new one.
+    let partial = file.with_extension("diff.dbranch-new");
+    let place = ["mv", "-T"].map(String::from).into_iter();
+    let place: Vec<String> = place
+        .chain([&partial, &file].map(|p| p.to_string_lossy().into_owned()))
+        .collect();
+    let made = (|| -> Result<(), Box<dyn std::error::Error>> {
+        // debdiff exits with 1 when the two differ, as they should.
+        match ui.run_to_file(&compare, &partial, repo)? {
+            _ if ui.dry_run => {}
+            1 => {}
+            0 => return Err("debdiff found no difference".into()),
+            code => return Err(format!("debdiff failed (exit {code})").into()),
+        }
+        ui.run_required(&place, repo)
+    })();
+    if made.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    made?;
+    if !ui.dry_run {
+        println!(
+            "The diff from {from} to {} is in {}",
+            new.version,
+            file.display()
+        );
+    }
+    Ok(crate::nmu::Diff {
+        from,
+        path: file.to_string_lossy().into_owned(),
+    })
+}
+
+/// The version an upload replaces, and its `.dsc`: the newest of the
+/// `older` changelog entries that was in the archive, by
+/// snapshot.debian.org. An entry it lacks was not accepted, as when an
+/// earlier NMU was cancelled, or only hours ago. When the snapshots can't be asked, the
+/// entry's `.dsc` beside the repository, in `parent`, has to do, unless
+/// that entry is an NMU too.
+fn replaced_dsc(
+    ui: &Ui,
+    repo: &Path,
+    parent: &Path,
+    fetched: &Path,
+    older: &[changelog::Header],
+) -> Result<(String, PathBuf), Box<dyn std::error::Error>> {
+    /// How many entries to ask for: one is usual.
+    const TRIES: usize = 5;
+    for entry in older.iter().take(TRIES) {
+        let (package, version) = (&entry.package, &entry.version);
+        status_line(
+            ui,
+            &format!("Fetching {package} {version} from snapshot.debian.org ..."),
+        );
+        let dsc = crate::nmu::dsc_name(package, version);
+        let fetch = crate::nmu::debsnap_argv(&fetched.to_string_lossy(), package, version);
+        let why = match ui.run_capture(&fetch, repo) {
+            Ok((0, _)) => match missing_part(fetched, &dsc) {
+                Some(file) if !ui.dry_run => format!("did not fetch {file}"),
+                _ => return Ok((version.clone(), fetched.join(dsc))),
+            },
+            Ok((_, out)) if crate::nmu::not_in_snapshots(&out) => {
+                eprintln!(
+                    "note: snapshot.debian.org has no {package} {version}; trying the version before it"
+                );
+                continue;
+            }
+            Ok((124, _)) => "took too long".to_string(),
+            Ok((127, _)) => "was not found".to_string(),
+            Ok((code, _)) => format!("failed (exit {code})"),
+            Err(e) => format!("could not be run ({e})"),
+        };
+        // It may have been cancelled, which only the snapshots tell.
+        if crate::nmu::is_nmu_version(version) {
+            return Err(format!(
+                "debsnap {why}, and whether the archive accepted {version}, an NMU, is unknown"
+            )
+            .into());
+        }
+        let local = parent.join(dsc);
+        if !local.exists() {
+            return Err(format!("debsnap {why}, and {} is not there", local.display()).into());
+        }
+        eprintln!(
+            "note: debsnap {why}; using {}, which may differ from the archive's",
+            local.display()
+        );
+        return Ok((version.clone(), local));
+    }
+    Err("snapshot.debian.org has none of the earlier versions in debian/changelog".into())
+}
+
+/// The first file missing from a source package in `dir`: its `.dsc`, or
+/// one it lists. `debsnap` succeeds even when a download failed.
+fn missing_part(dir: &Path, dsc: &str) -> Option<String> {
+    let Ok(text) = std::fs::read_to_string(dir.join(dsc)) else {
+        return Some(dsc.to_string());
+    };
+    let mut files = crate::nmu::dsc_files(&text).into_iter();
+    files.find(|f| !dir.join(f).exists())
+}
+
+/// What ftp-master's DELAYED queue says of an upload.
+#[derive(Debug, PartialEq, Eq)]
+enum Queue {
+    /// Listed, leaving at this time (`Delayed-Until`).
+    Until(String),
+    /// Not listed yet, or processed already.
+    Absent,
+    /// Not asked, or no answer.
+    Unknown,
+}
+
 /// Whether ftp-master lists the upload in its DELAYED queue, which is
 /// what the bug mail and the merge request note announce. When it does,
 /// also print the commands that cancel or reschedule it. Not listed
 /// means not there yet (the list lags an upload made moments ago) or
-/// already processed, so the bug mail waits for a later `--stage
+/// already processed, so an open bug's mail waits for a later `--stage
 /// notify`. When the list can't be fetched, the answer is unknown and
 /// it goes ahead.
-fn in_deferred_queue(
+fn deferred_queue(
     ui: &Ui,
     repo: &Path,
     package: &str,
     version: &str,
-) -> Result<bool, Box<dyn std::error::Error>> {
+) -> Result<Queue, Box<dyn std::error::Error>> {
     if !ui.dry_run && !sandogasa_cli::tool_exists("curl") {
         eprintln!("note: curl not found, so the DELAYED queue was not checked");
-        return Ok(true);
+        return Ok(Queue::Unknown);
     }
     ui.step(&format!(
         "Check that {package} {version} is in the DELAYED queue"
@@ -3741,21 +3998,21 @@ fn in_deferred_queue(
     let argv = crate::nmu::deferred_status_argv();
     ui.show_command(&argv);
     if ui.dry_run {
-        return Ok(true);
+        return Ok(Queue::Unknown);
     }
     ui.pause_if_explain();
     let (code, out, _) = match ui.run_query(&argv, repo) {
         Ok(result) => result,
         Err(e) => {
             eprintln!("warning: fetching the DELAYED queue failed ({e}); going ahead without it");
-            return Ok(true);
+            return Ok(Queue::Unknown);
         }
     };
     if code != 0 {
         eprintln!(
             "warning: fetching the DELAYED queue failed (exit {code}); going ahead without it"
         );
-        return Ok(true);
+        return Ok(Queue::Unknown);
     }
     match crate::nmu::deferred_entry(&out, package, version) {
         Some(entry) => {
@@ -3764,7 +4021,7 @@ fn in_deferred_queue(
                 entry.until
             );
             print_dcut_commands(&entry.changes);
-            Ok(true)
+            Ok(Queue::Until(entry.until))
         }
         None => {
             eprintln!(
@@ -3773,7 +4030,7 @@ fn in_deferred_queue(
                  bugs it closes and get the dcut commands that cancel or reschedule it \
                  (once processed, the upload's Closes: has told the bugs)."
             );
-            Ok(false)
+            Ok(Queue::Absent)
         }
     }
 }
@@ -3816,41 +4073,22 @@ fn status_line(ui: &Ui, line: &str) {
     }
 }
 
-/// The closed bugs already tagged pending, which need no DELAYED mail:
-/// an nmudiff sent with the upload tags them. Empty when the query
-/// can't run or fails, so every bug gets its mail offered.
-fn pending_bugs(
-    ui: &Ui,
-    repo: &Path,
-    bugs: &[u32],
-) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
-    let argv = crate::nmu::bts_status_argv(bugs);
-    if !ui.dry_run && !sandogasa_cli::tool_exists("bts") {
-        eprintln!("note: bts (devscripts) not found, so the bugs' tags were not checked");
-        return Ok(Vec::new());
-    }
-    ui.step("Check which of the bugs the NMU closes are tagged pending already");
-    status_line(ui, "Checking the closed bugs' tags with bts status ...");
-    let (code, out) = ui.run_capture(&argv, repo)?;
-    if code != 0 {
-        eprintln!("warning: bts status failed (exit {code}); offering the mail for every bug");
-        return Ok(Vec::new());
-    }
-    Ok(crate::nmu::pending_bugs(&out))
-}
-
-/// Offer the DELAYED mail for one bug: open it in the mail client with
+/// Offer the mail for one bug: open it in the mail client with
 /// `xdg-email` (at a terminal, defaulting to yes; `--yes` opens it), or
 /// print it where there is no client to open it in or no terminal.
 fn tell_bug(
     ui: &Ui,
     repo: &Path,
-    mail: &crate::nmu::DelayedMail,
+    mail: &crate::nmu::BugMail,
     assume_yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     ui.step(&format!(
-        "Tell {} the upload waits in DELAYED, tagging it pending (Control: tag -1 + pending)",
-        mail.to
+        "Tell {} of the upload{}",
+        mail.to,
+        match mail.diff {
+            Some(_) => ", with its diff",
+            None => "",
+        }
     ));
     let argv = crate::nmu::xdg_email_argv(mail);
     if ui.dry_run {
@@ -3867,6 +4105,9 @@ fn tell_bug(
         && (assume_yes || ui.confirm("Open this mail in your mail client to send?"));
     if open {
         if ui.run(&argv, repo)? {
+            if let Some(diff) = &mail.diff {
+                println!("Before sending it, check that {diff} is attached");
+            }
             return Ok(());
         }
         eprintln!("warning: xdg-email could not open the mail; here it is to send by hand");
@@ -3874,6 +4115,9 @@ fn tell_bug(
     println!("Send this mail (dbranch sends nothing to the bug tracker):");
     println!("    To: {}", mail.to);
     println!("    Subject: {}", mail.subject);
+    if let Some(diff) = &mail.diff {
+        println!("    Attach: {diff}");
+    }
     println!();
     for line in mail.body.lines() {
         println!("    {line}");

@@ -287,6 +287,32 @@ impl Ui {
         }
     }
 
+    /// Like [`Ui::run_status`], but writing the command's stdout to
+    /// `file` (relative to `cwd`, replaced if it exists), byte for byte:
+    /// for output that need not be UTF-8, such as a diff. Narrated as
+    /// `<command> > <file>`. A child killed by a signal, whose output is
+    /// cut short, reports 128 plus the signal, as a shell does.
+    pub fn run_to_file(&self, argv: &[String], file: &Path, cwd: &Path) -> std::io::Result<i32> {
+        let mut shown = argv.to_vec();
+        shown.push(">".to_string());
+        shown.push(file.display().to_string());
+        self.show_command_raw(&shown, argv.len());
+        if self.dry_run {
+            return Ok(0);
+        }
+        if self.explain {
+            self.pause();
+        }
+        let status = Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(cwd)
+            .stdout(std::fs::File::create(cwd.join(file))?)
+            .status()?;
+        let signal = || std::os::unix::process::ExitStatusExt::signal(&status);
+        let code = status.code().or_else(|| Some(128 + signal()?));
+        Ok(code.unwrap_or(1))
+    }
+
     /// [`Ui::show_command`] with the argument at `raw_at` printed as
     /// is (a shell operator such as `|`, which must not be quoted).
     fn show_command_raw(&self, argv: &[String], raw_at: usize) {
@@ -460,6 +486,32 @@ mod tests {
         };
         dry.run_required_with_input("hello\n", &sh("exit 3"), Path::new("."))
             .unwrap();
+    }
+
+    #[test]
+    fn output_goes_to_the_file_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let ui = Ui {
+            explain: false,
+            dry_run: false,
+            quiet: false,
+        };
+        let argv = ["sh", "-c", "printf '\\351\\n'; exit 1"].map(String::from);
+        let file = Path::new("out");
+        assert_eq!(ui.run_to_file(&argv, file, dir.path()).unwrap(), 1);
+        let path = dir.path().join(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xe9\n");
+        // Killed partway is no ordinary failure.
+        let killed = ["sh", "-c", "kill -9 $$"].map(String::from);
+        assert_eq!(ui.run_to_file(&killed, file, dir.path()).unwrap(), 137);
+        // A dry run leaves the file alone.
+        let dry = Ui {
+            dry_run: true,
+            ..ui
+        };
+        let other = Path::new("other");
+        assert_eq!(dry.run_to_file(&argv, other, dir.path()).unwrap(), 0);
+        assert!(!dir.path().join(other).exists());
     }
 
     #[test]

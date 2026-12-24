@@ -27,6 +27,8 @@ pub enum Delay {
 pub struct Nmu {
     /// Who signs the entry.
     pub signer: Person,
+    /// When it was signed, in seconds since the epoch.
+    pub signed: Option<i64>,
     /// Who is in `Maintainer` and `Uploaders`.
     pub maintainers: Vec<Person>,
     /// Bug numbers the entry closes.
@@ -47,15 +49,25 @@ pub struct Suggestion {
     pub evidence: Vec<String>,
 }
 
-/// The mail telling a bug that its fix waits in DELAYED: to
-/// `<bug>@bugs.debian.org`, which reaches the maintainer and the bug
-/// log, carrying `Control: tag -1 + pending` so one mail does both.
+/// What an upload changes, written to a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DelayedMail {
+pub struct Diff {
+    /// The version it starts from.
+    pub from: String,
+    pub path: String,
+}
+
+/// A mail telling a bug that its fix was uploaded: to
+/// `<bug>@bugs.debian.org`, which reaches the maintainer and the bug
+/// log, carrying `Control: tag -1 + ...` so one mail does both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BugMail {
     pub to: String,
     pub subject: String,
     /// The body, wrapped for mail.
     pub body: String,
+    /// The path of the diff to attach.
+    pub diff: Option<String>,
 }
 
 /// An upload waiting in the archive's DELAYED queue, from
@@ -126,7 +138,7 @@ pub fn parse_delay(value: &str) -> Result<Delay, String> {
 /// the entry has no signer to compare.
 pub fn detect(changelog: &str, control: &str) -> Option<Nmu> {
     let entry = top_entry(changelog);
-    let signer = signer(&entry)?;
+    let (signer, signed) = signer(&entry)?;
     let maintainers = maintainers(control);
     // By address alone, as dch does.
     let listed = |m: &Person| m.address.eq_ignore_ascii_case(&signer.address);
@@ -156,6 +168,7 @@ pub fn detect(changelog: &str, control: &str) -> Option<Nmu> {
     }
     Some(Nmu {
         signer,
+        signed,
         maintainers,
         closes: closes(&entry.join("\n")),
         problems,
@@ -183,8 +196,8 @@ pub fn suggest_delay(nmu: &Nmu, bugs: &[Bug], now: i64) -> Option<Suggestion> {
     // is always decoded.
     let last_reply = |bug: &Bug| {
         let reported_by_maintainer = maintains(&bug.submitter);
-        let messages = bug.messages.as_ref()?.iter().rev();
-        messages
+        bug.replies()?
+            .rev()
             .filter(|m| !m.from.is(&nmu.signer))
             .find(|m| reported_by_maintainer || maintains(&m.from) || !m.from.is(&bug.submitter))
             .cloned()
@@ -281,7 +294,6 @@ pub fn deferred_entry(status: &str, package: &str, version: &str) -> Option<Defe
         };
         // The status's Version comes from the .changes, epoch and all;
         // compare with and without it.
-        let no_epoch = |v: &str| v.split_once(':').map_or(v, |(_, rest)| rest).to_string();
         if field("Source").as_deref() == Some(package)
             && field("Version").is_some_and(|v| no_epoch(&v) == no_epoch(version))
         {
@@ -323,76 +335,165 @@ pub fn dcut_reschedule(dcut: Dcut, changes: &str) -> String {
     format!("dcut {DELAYED_HOST} {command}")
 }
 
-/// `bts status <bugs> fields:bug_num,tags` — the closed bugs' tags in
-/// one query, to tell which are already tagged pending (an nmudiff
-/// sent with the upload tags its bug, unless `--no-pending`).
-pub fn bts_status_argv(bugs: &[u32]) -> Vec<String> {
-    let mut v = vec!["bts".to_string(), "status".to_string()];
-    v.extend(bugs.iter().map(u32::to_string));
-    v.push("fields:bug_num,tags".to_string());
-    v
+/// When `nmu`'s signer sent `bug` the diff of this upload, in seconds
+/// since the epoch: a mail with `nmudiff`'s subject, or a diff attached
+/// that is named for this version. Someone else's diff of the same
+/// version is another change, and a reply to it is no diff; nor does one
+/// older than the changelog entry count, as when the NMU was cancelled,
+/// corrected and uploaded again under the same version. `None` when there is none, or when the
+/// bug's log could not be read.
+pub fn diff_sent(nmu: &Nmu, bug: &Bug, package: &str, version: &str) -> Option<i64> {
+    let title = diff_subject(package, version);
+    let version = no_epoch(version);
+    let stems = [
+        format!("{package}_{version}"),
+        format!("{package}-{version}"),
+    ];
+    let is_diff = |name: &String| {
+        stems
+            .iter()
+            .filter_map(|stem| name.strip_prefix(stem.as_str()))
+            .map(|rest| rest.strip_prefix("-nmu").unwrap_or(rest))
+            .any(|rest| matches!(rest, ".debdiff" | ".diff" | ".patch"))
+    };
+    bug.messages
+        .iter()
+        .flatten()
+        .filter(|m| m.from.is(&nmu.signer) && nmu.signed.is_none_or(|t| m.received >= t))
+        .find(|m| m.subject == title || m.attachments.iter().any(is_diff))
+        .map(|m| m.received)
 }
 
-/// The bugs `bts status ... fields:bug_num,tags` reports as tagged
-/// pending. Each bug is a block of `field<TAB>value` lines.
-pub fn pending_bugs(status: &str) -> Vec<u32> {
-    let mut pending = Vec::new();
-    let mut bug = None;
-    for line in status.lines() {
-        match line.split_once('\t') {
-            Some(("bug_num", n)) => bug = n.trim().parse::<u32>().ok(),
-            Some(("tags", tags)) => {
-                if let Some(n) = bug
-                    && tags.split_whitespace().any(|t| t == "pending")
-                {
-                    pending.push(n);
-                }
-            }
-            _ => {}
-        }
-    }
-    pending
+/// Whether the archive accepted this upload and told `bug` so, by the
+/// mail that closes it ("Bug#1: fixed in <package> <version>").
+pub fn accepted(bug: &Bug, package: &str, version: &str) -> bool {
+    let fixed = format!(": fixed in {package} {version}");
+    let mut messages = bug.messages.iter().flatten();
+    messages.any(|m| m.subject.ends_with(&fixed))
 }
 
-/// The DELAYED mail for one bug the NMU closes.
-pub fn delayed_mail(bug: u32, package: &str, version: &str, days: u8) -> DelayedMail {
-    let note = match days {
+/// Whether [`debsnap_argv`]'s output says that the snapshots lack the
+/// version. Its exit status, 2, doesn't tell: some failures to fetch
+/// share it.
+pub fn not_in_snapshots(output: &str) -> bool {
+    output.contains("No matching versions found")
+}
+
+/// `debsnap -d <dir> <package> <version>` — fetch a version of the
+/// source package that was in the archive, from snapshot.debian.org: the
+/// pool drops the version an NMU replaces.
+pub fn debsnap_argv(dir: &str, package: &str, version: &str) -> Vec<String> {
+    ["timeout", "300", "debsnap", "-d", dir, package, version]
+        .map(String::from)
+        .to_vec()
+}
+
+/// `debdiff <old .dsc> <new .dsc>` — what the upload changes.
+pub fn debdiff_argv(old: &str, new: &str) -> Vec<String> {
+    ["debdiff", old, new].map(String::from).to_vec()
+}
+
+/// Whether a version is numbered as an NMU's (`1.25-1.1`, `1.2+nmu1`).
+pub fn is_nmu_version(version: &str) -> bool {
+    version_problem(version).is_none()
+}
+
+/// The name of a source package version's `.dsc`.
+pub fn dsc_name(package: &str, version: &str) -> String {
+    format!("{package}_{}.dsc", no_epoch(version))
+}
+
+/// The files a `.dsc` lists in `Checksums-Sha256`: the rest of the
+/// source package.
+pub fn dsc_files(dsc: &str) -> Vec<String> {
+    dsc.lines()
+        .skip_while(|l| !l.starts_with("Checksums-Sha256:"))
+        .skip(1)
+        .take_while(|l| l.starts_with(' '))
+        .filter_map(|l| l.split_whitespace().nth(2))
+        .map(String::from)
+        .collect()
+}
+
+/// The name `nmudiff` gives the diff it mails.
+pub fn diff_name(package: &str, version: &str) -> String {
+    format!("{package}-{}-nmu.diff", no_epoch(version))
+}
+
+/// The mail to one bug the NMU closes: that it was uploaded, and when it
+/// leaves the DELAYED queue (`until`, the queue's own answer, or counted
+/// from the upload without one), adding `tags` to the bug, with `diff`
+/// attached. With a diff it has `nmudiff`'s subject, by which
+/// [`diff_sent`] finds it later. `Delay::None` also stands for an upload
+/// that has left the queue: the mail says nothing of waiting.
+pub fn bug_mail(
+    bug: u32,
+    package: &str,
+    version: &str,
+    delay: Delay,
+    until: Option<&str>,
+    tags: &[&str],
+    diff: Option<&Diff>,
+) -> BugMail {
+    let mut note = format!("I've uploaded an NMU of {package} ({version}), fixing this bug");
+    note.push_str(&match delay {
+        Delay::None => ".".to_string(),
         // DELAYED/0 is processed at the next queue run, too soon for an
         // answer to change anything.
-        0 => format!(
-            "I've uploaded an NMU of {package} ({version}), fixing this bug, to \
-             DELAYED/0, so it reaches the archive at the next queue run."
-        ),
-        _ => format!(
-            "I've uploaded an NMU of {package} ({version}), fixing this bug, to \
-             DELAYED/{days}. It reaches the archive in {days} day{s} unless it is \
-             delayed further or cancelled; please tell me if you'd like either.",
-            s = if days == 1 { "" } else { "s" }
-        ),
-    };
-    let mut body = String::from("Control: tag -1 + pending\n\n");
+        Delay::Days(0) => {
+            ", to DELAYED/0, so it reaches the archive at the next queue run.".to_string()
+        }
+        Delay::Days(days) => {
+            // The day alone: the queue doesn't name its time zone.
+            let when = match until.and_then(|u| u.split_whitespace().next()) {
+                Some(date) => format!("on {date}"),
+                None => format!("in {days} day{}", if days == 1 { "" } else { "s" }),
+            };
+            format!(
+                ", to DELAYED/{days}. It reaches the archive {when} unless it is delayed \
+                 further or cancelled; please tell me if you'd like either."
+            )
+        }
+    });
+    if let Some(diff) = diff {
+        note.push_str(&format!(" The diff from {} is attached.", diff.from));
+    }
+    let mut body = String::new();
+    if !tags.is_empty() {
+        body = format!("Control: tag -1 + {}\n\n", tags.join(" "));
+    }
     for line in wrap(&note, MAIL_WIDTH) {
         body.push_str(&line);
         body.push('\n');
     }
-    DelayedMail {
+    let subject = match (diff, delay) {
+        (Some(_), _) => diff_subject(package, version),
+        (None, Delay::Days(days)) => format!("{package} {version} uploaded to DELAYED/{days}"),
+        (None, Delay::None) => format!("{package} {version} uploaded"),
+    };
+    BugMail {
         to: format!("{bug}@bugs.debian.org"),
-        subject: format!("{package} {version} uploaded to DELAYED/{days}"),
+        subject,
         body,
+        diff: diff.map(|d| d.path.clone()),
     }
 }
 
-/// `xdg-email --subject <s> --body <b> <to>` — open the mail in the
-/// desktop's mail client, for the person to read and send.
-pub fn xdg_email_argv(mail: &DelayedMail) -> Vec<String> {
-    vec![
+/// `xdg-email --subject <s> --body <b> [--attach <diff>] <to>` — open the
+/// mail in the desktop's mail client, for the person to read and send.
+pub fn xdg_email_argv(mail: &BugMail) -> Vec<String> {
+    let mut v = vec![
         "xdg-email".to_string(),
         "--subject".to_string(),
         mail.subject.clone(),
         "--body".to_string(),
         mail.body.clone(),
-        mail.to.clone(),
-    ]
+    ];
+    if let Some(diff) = &mail.diff {
+        v.extend(["--attach".to_string(), diff.clone()]);
+    }
+    v.push(mail.to.clone());
+    v
 }
 
 /// How every note [`mr_note`] writes for this upload starts, so a
@@ -423,6 +524,16 @@ pub fn mr_note(package: &str, version: &str, delay: Delay, bugs: &[u32]) -> Stri
 /// The width a mail body is wrapped at, leaving room for `> ` quoting
 /// in replies.
 const MAIL_WIDTH: usize = 68;
+
+/// The subject `nmudiff` gives its mail.
+fn diff_subject(package: &str, version: &str) -> String {
+    format!("{package}: diff for NMU version {version}")
+}
+
+/// A version without its epoch, as file names have it.
+fn no_epoch(version: &str) -> &str {
+    version.split_once(':').map_or(version, |(_, rest)| rest)
+}
 
 /// Wrap `text` at word boundaries to lines of at most `width`
 /// characters (a longer word gets a line of its own).
@@ -471,10 +582,14 @@ fn ago(seconds: i64) -> String {
     }
 }
 
-/// Who signs the entry, from its ` -- Name <address>  date` trailer.
-fn signer(entry: &[&str]) -> Option<Person> {
+/// Who signs the entry, and when, from its ` -- Name <address>  date`
+/// trailer.
+fn signer(entry: &[&str]) -> Option<(Person, Option<i64>)> {
     let trailer = entry.last()?.strip_prefix(" -- ")?;
-    people(trailer).into_iter().next()
+    let date = trailer.rsplit_once('>')?.1.trim();
+    let signed = chrono::DateTime::parse_from_rfc2822(date).ok();
+    let signer = people(trailer).into_iter().next()?;
+    Some((signer, signed.map(|d| d.timestamp())))
 }
 
 /// The people in the source stanza's `Maintainer` and `Uploaders`
@@ -643,6 +758,8 @@ Maintainer: Not The Source <other@example.org>
                         report: false,
                         received: NOW - days * DAY,
                         from: who(from),
+                        subject: String::new(),
+                        attachments: Vec::new(),
                     })
                     .collect(),
             ),
@@ -887,39 +1004,157 @@ Changes:
     }
 
     #[test]
-    fn bts_status_is_one_query_and_pending_is_read_per_bug() {
-        assert_eq!(
-            bts_status_argv(&[1, 2]),
-            ["bts", "status", "1", "2", "fields:bug_num,tags"]
-        );
-        let out = "bug_num\t1145454\ntags\tforky ftbfs sid patch\n\n\
-                   bug_num\t2\ntags\tpatch pending\n\nbug_num\t3\ntags\t\n";
-        assert_eq!(pending_bugs(out), [2]);
-        assert!(pending_bugs("").is_empty());
+    fn a_diff_counts_as_sent_only_for_this_upload() {
+        let me = "A Developer <dev@example.org>";
+        let entry = changelog("1:1.25-1.1", "Non-maintainer upload.", me);
+        let nmu = detect(&entry, CONTROL).unwrap();
+        let sent = |by: &str, subject: &str, attachment: &str| {
+            let mut bug = bug(1, "serious", 30, &[(3, by)]);
+            let mail = &mut bug.messages.as_mut().unwrap()[0];
+            mail.subject = subject.to_string();
+            mail.attachments = vec![attachment.to_string()];
+            diff_sent(&nmu, &bug, "libdeflate", "1:1.25-1.1").is_some()
+        };
+        let titled = "libdeflate: diff for NMU version 1:1.25-1.1";
+        assert!(sent(me, titled, ""));
+        for name in [
+            "libdeflate_1.25-1.1.debdiff",
+            "libdeflate-1.25-1.1-nmu.diff",
+            "libdeflate-1.25-1.1.patch",
+        ] {
+            assert!(sent(me, "hello", name), "{name}");
+        }
+        // Another version's, or no diff at all.
+        for name in [
+            "libdeflate_1.25-1.10.debdiff",
+            "libdeflate_1.25-1.1.1.debdiff",
+            "libdeflate_1.25-1.debdiff",
+            "libdeflate_1.25-1.1.build",
+        ] {
+            assert!(!sent(me, "hello", name), "{name}");
+        }
+        assert!(!sent(me, &format!("{titled}0"), ""));
+        // Mailed before the entry was signed: the diff of an earlier try.
+        let mut later = nmu.clone();
+        later.signed = Some(NOW);
+        let mut old = bug(1, "serious", 30, &[(3, me)]);
+        old.messages.as_mut().unwrap()[0].subject = titled.to_string();
+        assert!(diff_sent(&nmu, &old, "libdeflate", "1:1.25-1.1").is_some());
+        assert!(diff_sent(&later, &old, "libdeflate", "1:1.25-1.1").is_none());
+        // Nor is a reply to someone else's.
+        assert!(!sent(me, &format!("Re: {titled}"), ""));
+        // Someone else's NMU of the same version is another change.
+        assert!(!sent("Other <other@example.org>", titled, ""));
+
+        let mut unread = bug(1, "serious", 30, &[]);
+        unread.messages = None;
+        assert_eq!(diff_sent(&nmu, &unread, "libdeflate", "1.25-1.1"), None);
     }
 
     #[test]
-    fn delayed_mail_tags_and_says_how_long() {
-        let mail = delayed_mail(1145454, "libdeflate", "1.25-1.1", 2);
-        assert_eq!(mail.to, "1145454@bugs.debian.org");
-        assert_eq!(mail.subject, "libdeflate 1.25-1.1 uploaded to DELAYED/2");
-        assert!(mail.body.starts_with("Control: tag -1 + pending\n\n"));
-        assert!(mail.body.contains("in 2 days"));
-        assert!(
-            mail.body.lines().all(|l| l.len() <= MAIL_WIDTH),
-            "{}",
-            mail.body
+    fn an_upload_is_accepted_when_the_archive_told_the_bug() {
+        let mut closed = bug(1, "serious", 30, &[(3, "F <f@example.org>")]);
+        // As in libdeflate's #1145454.
+        let subject = "Bug#1145454: fixed in libdeflate 1.25-1.1";
+        closed.messages.as_mut().unwrap()[0].subject = subject.to_string();
+        assert!(accepted(&closed, "libdeflate", "1.25-1.1"));
+        assert!(!accepted(&closed, "libdeflate", "1.25-1"));
+        closed.messages = None;
+        assert!(!accepted(&closed, "libdeflate", "1.25-1.1"));
+    }
+
+    #[test]
+    fn the_diff_is_made_with_devscripts() {
+        assert!(not_in_snapshots(
+            "debsnap: No matching versions found for hello\n"
+        ));
+        assert!(!not_in_snapshots("debsnap: No source files found\n"));
+        assert_eq!(
+            debsnap_argv("/tmp/x/old", "hello", "1:2.10-5"),
+            [
+                "timeout",
+                "300",
+                "debsnap",
+                "-d",
+                "/tmp/x/old",
+                "hello",
+                "1:2.10-5"
+            ]
+        );
+        assert!(is_nmu_version("1:2.10-5.1"));
+        assert!(!is_nmu_version("1:2.10-5"));
+        assert_eq!(debdiff_argv("a", "b"), ["debdiff", "a", "b"]);
+        assert_eq!(dsc_name("hello", "1:2.10-5"), "hello_2.10-5.dsc");
+        let dsc = "Format: 3.0 (quilt)\nChecksums-Sha256:\n aa 12 a.orig.tar.xz\n \
+                   bb 34 a.debian.tar.xz\nFiles:\n cc 12 other\n";
+        assert_eq!(dsc_files(dsc), ["a.orig.tar.xz", "a.debian.tar.xz"]);
+        assert!(dsc_files("").is_empty());
+        assert_eq!(diff_name("hello", "1:2.10-5.1"), "hello-2.10-5.1-nmu.diff");
+    }
+
+    #[test]
+    fn a_bugs_mail_says_how_long_and_carries_the_diff() {
+        let mail = |delay, tags: &[&str], diff| {
+            bug_mail(1145454, "libdeflate", "1.25-1.1", delay, None, tags, diff)
+        };
+        let diff = Diff {
+            from: "1.25-1".to_string(),
+            path: "/x/a.diff".to_string(),
+        };
+        let plain = mail(Delay::Days(2), &["pending"], None);
+        assert_eq!(plain.to, "1145454@bugs.debian.org");
+        assert_eq!(plain.subject, "libdeflate 1.25-1.1 uploaded to DELAYED/2");
+        assert!(plain.body.starts_with("Control: tag -1 + pending\n\nI've"));
+        assert!(plain.body.contains("in 2 days"));
+        assert!(!plain.body.contains("attached"));
+        assert_eq!(
+            xdg_email_argv(&plain),
+            [
+                "xdg-email",
+                "--subject",
+                &plain.subject,
+                "--body",
+                &plain.body,
+                "1145454@bugs.debian.org"
+            ]
         );
         assert!(
-            delayed_mail(1, "x", "1-1.1", 1)
+            mail(Delay::Days(1), &[], None)
                 .body
                 .contains("in 1 day unless")
         );
-        assert_eq!(
-            xdg_email_argv(&mail)[..4],
-            ["xdg-email", "--subject", &mail.subject, "--body"]
+
+        let full = mail(Delay::Days(2), &["patch", "pending"], Some(&diff));
+        assert_eq!(full.subject, "libdeflate: diff for NMU version 1.25-1.1");
+        assert!(full.body.starts_with("Control: tag -1 + patch pending\n"));
+        let text = full.body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.ends_with("The diff from 1.25-1 is attached."),
+            "{text}"
         );
-        assert_eq!(xdg_email_argv(&mail)[5], "1145454@bugs.debian.org");
+        assert!(full.body.lines().all(|l| l.len() <= MAIL_WIDTH));
+        assert_eq!(
+            xdg_email_argv(&full)[5..],
+            ["--attach", "/x/a.diff", "1145454@bugs.debian.org"]
+        );
+
+        // The queue's own date counts, on whatever day this is sent.
+        let until = Some("2026-12-03 11:53:05");
+        let dated = bug_mail(1, "x", "1-1.1", Delay::Days(5), until, &[], None);
+        let text = dated.body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.contains("reaches the archive on 2026-12-03 unless"),
+            "{text}"
+        );
+        assert!(!text.contains("5 days"), "{text}");
+
+        let direct = mail(Delay::None, &[], Some(&diff));
+        assert!(direct.body.starts_with("I've uploaded"), "{}", direct.body);
+        assert!(!direct.body.contains("DELAYED"), "{}", direct.body);
+        assert_eq!(
+            mail(Delay::None, &[], None).subject,
+            "libdeflate 1.25-1.1 uploaded"
+        );
     }
 
     #[test]

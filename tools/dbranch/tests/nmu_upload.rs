@@ -55,7 +55,9 @@ fn fixture(version: &str, first: &str, signer: &str) -> tempfile::TempDir {
         format!(
             "libdeflate ({version}) unstable; urgency=medium\n\n  * {first}\n  \
              * Fix FTBFS with glibc 2.43 (Closes: #1145454).\n\n \
-             -- {signer}  Fri, 13 Nov 2026 21:19:42 +0000\n"
+             -- {signer}  Fri, 13 Nov 2026 21:19:42 +0000\n\n\
+             libdeflate (1.25-1) unstable; urgency=low\n\n  * New upstream version 1.25\n\n \
+             -- A Maintainer <maintainer@example.org>  Sat, 30 May 2026 09:17:44 +0100\n"
         ),
     )
     .unwrap();
@@ -76,6 +78,7 @@ fn fixture(version: &str, first: &str, signer: &str) -> tempfile::TempDir {
         "Files:\n libdeflate_1.25-1.1.dsc\n",
     )
     .unwrap();
+    std::fs::write(dir.path().join(format!("libdeflate_{version}.dsc")), "").unwrap();
     dir
 }
 
@@ -113,7 +116,10 @@ fn stubs(state: &Path) -> tempfile::TempDir {
                  t='{TAGS}'; [ -e {tags} ] && read -r t < {tags}\n\
                  s=serious; [ -e {state}/severity ] && read -r s < {state}/severity\n\
                  printf 'bug_num\\t1145454\\nseverity\\t%s\\ndate\\t1787653024\\n\
-                 tags\\t%s\\noriginator\\tR <r@example.org>\\n' \"$s\" \"$t\""
+                 tags\\t%s\\noriginator\\tR <r@example.org>\\n' \"$s\" \"$t\"\n\
+                 [ -e {state}/done ] && printf 'done\\tR <r@example.org>\\n'\n\
+                 [ -e {state}/merged ] && printf 'mergedwith\\t2\\n\\nbug_num\\t2\\n\
+                 severity\\tserious\\ndate\\t1787653024\\nmergedwith\\t1145454\\n'; exit 0"
             ),
         ),
         (
@@ -146,7 +152,14 @@ fn stubs(state: &Path) -> tempfile::TempDir {
                  [ -e {state}/log-timeout ] && exit 124\n\
                  [ -e {state}/log-fail ] && {{ printf '\\n-- end of bug log, curl exit 22\\n'; exit 22; }}\n\
                  printf 'From r@example.org Tue Aug 25 10:15:28 2026\\n\
-                 From: R <r@example.org>\\n\\nIt fails.\\n\\n-- end of bug log, curl exit 0\\n'\n\
+                 From: R <r@example.org>\\n\\nIt fails.\\n'\n\
+                 [ -e {state}/diff-sent ] && printf '\\nFrom m@example.org Fri Nov 13 22:06:39 2026\\n\
+                 From: Michel Lind <m@example.org>\\n\
+                 Subject: libdeflate: diff for NMU version 1.25-1.1\\n\\nHello.\\n'\n\
+                 [ -e {state}/accepted ] && printf '\\nFrom f@example.org Thu Dec  3 21:46:03 2026\\n\
+                 From: Debian FTP Masters <f@example.org>\\n\
+                 Subject: Bug#1145454: fixed in libdeflate 1.25-1.1\\n\\nHello.\\n'\n\
+                 printf '\\n-- end of bug log, curl exit 0\\n'\n\
                  exit 0 ;; esac\n\
                  [ -e {state}/curl-fail ] && exit 7\n\
                  [ -e {state}/queue-empty ] && exit 0\n\
@@ -162,6 +175,28 @@ fn stubs(state: &Path) -> tempfile::TempDir {
                 .to_string(),
         ),
         ("dput", format!("echo \"dput $*\" >> {calls}")),
+        // The replaced version, as `debsnap -d <dir> <package> <version>`
+        // puts it in <dir>.
+        (
+            "debsnap",
+            format!(
+                "[ -e {state}/debsnap-fail ] && exit 2\n\
+                 [ -e {state}/no-snapshot-$4 ] && {{ echo 'debsnap: No matching versions found' >&2; exit 2; }}\n\
+                 mkdir \"$2\" && : > \"$2/$3_$4.dsc\"\n\
+                 [ -e {state}/debsnap-partial ] && printf \
+                 'Checksums-Sha256:\\n aa 1 gone.tar.xz\\n' > \"$2/$3_$4.dsc\"; exit 0"
+            ),
+        ),
+        // Names what it compares, with a byte that isn't UTF-8.
+        (
+            "debdiff",
+            format!(
+                "[ -e {state}/debdiff-fail ] && exit 255\n\
+                 [ -e {state}/debdiff-same ] && exit 0\n\
+                 [ -e \"$1\" ] && [ -e \"$2\" ] || exit 2\n\
+                 printf '\\351 %s %s\\n' \"$1\" \"$2\"; exit 1"
+            ),
+        ),
         // dput-ng's, told by its imports without running it.
         (
             "dcut",
@@ -177,7 +212,7 @@ fn stubs(state: &Path) -> tempfile::TempDir {
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
         std::fs::set_permissions(dir.path().join("curl"), mode).unwrap();
     }
-    for tool in ["git", "timeout"] {
+    for tool in ["git", "mkdir", "mv", "timeout"] {
         std::os::unix::fs::symlink(which(tool), dir.path().join(tool)).unwrap();
     }
     dir
@@ -217,6 +252,9 @@ fn upload(dir: &tempfile::TempDir, extra: &[&str]) -> (bool, String, String) {
 
 const CHANGES: &str = "../libdeflate_1.25-1.1_source.changes";
 
+/// Where the NMU's diff is written, beside the repository.
+const DIFF: &str = "libdeflate-1.25-1.1-nmu.diff";
+
 #[test]
 fn an_nmu_goes_to_delayed_and_prints_the_bug_steps() {
     let dir = nmu();
@@ -240,10 +278,25 @@ fn an_nmu_goes_to_delayed_and_prints_the_bug_steps() {
     assert!(out.contains("Send this mail"), "{out}");
     assert!(out.contains("To: 1145454@bugs.debian.org"), "{out}");
     assert!(
-        out.contains("Subject: libdeflate 1.25-1.1 uploaded to DELAYED/2"),
+        out.contains("Subject: libdeflate: diff for NMU version 1.25-1.1"),
         "{out}"
     );
     assert!(out.contains("Control: tag -1 + pending"), "{out}");
+    assert!(out.contains("on 2026-12-03 unless"), "{out}");
+    // With the diff from the version it replaces, byte for byte.
+    let diff = dir.path().join(DIFF);
+    assert!(
+        out.contains(&format!(
+            "Attach: {}",
+            diff.canonicalize().unwrap().display()
+        )),
+        "{out}"
+    );
+    let diff = std::fs::read(diff).unwrap();
+    assert!(diff.starts_with(b"\xe9 "), "{diff:?}");
+    let diff = String::from_utf8_lossy(&diff);
+    assert!(diff.contains("/old/libdeflate_1.25-1.dsc "), "{diff}");
+    assert!(diff.contains("/libdeflate_1.25-1.1.dsc\n"), "{diff}");
     assert!(
         out.contains(
             "Note for https://salsa.debian.org/deflate-team/libdeflate/-/merge_requests/7"
@@ -273,17 +326,218 @@ fn yes_posts_the_merge_request_note_but_mails_nothing_without_a_terminal() {
 }
 
 #[test]
-fn a_bug_tagged_pending_already_gets_no_mail() {
+fn a_bug_gets_only_what_it_lacks() {
+    let args = ["--upload-target", "ftp-master", "--delayed", "2"];
     let dir = nmu();
-    std::fs::write(dir.path().join("tags"), "patch pending\n").unwrap();
-    let (ok, out, _) = upload(&dir, &["--upload-target", "ftp-master", "--delayed", "2"]);
+    // Tagged pending, without the diff.
+    std::fs::write(dir.path().join("tags"), "pending\n").unwrap();
+    let (ok, out, _) = upload(&dir, &args);
     assert!(ok, "{out}");
-    assert!(!out.contains("Send this mail"), "{out}");
+    assert!(out.contains("Control: tag -1 + patch\n"), "{out}");
+    assert!(out.contains("Attach: "), "{out}");
+    std::fs::remove_file(dir.path().join(DIFF)).unwrap();
+
+    // Both: nothing to send, and no diff to make.
+    std::fs::write(dir.path().join("diff-sent"), "").unwrap();
+    let (ok, out, _) = upload(&dir, &args);
+    assert!(ok, "{out}");
     assert!(
-        out.contains("#1145454 is tagged pending already; no mail needed"),
+        out.contains("#1145454 has the diff of libdeflate 1.25-1.1 already, sent 2026-11-13"),
         "{out}"
     );
+    assert!(!out.contains("Send this mail"), "{out}");
+    assert!(!dir.path().join(DIFF).exists());
     assert!(out.contains("Note for https://"), "{out}");
+
+    // The diff, but no word of the delay.
+    std::fs::write(dir.path().join("tags"), "patch\n").unwrap();
+    let (_, out, _) = upload(&dir, &args);
+    assert!(
+        out.contains("Subject: libdeflate 1.25-1.1 uploaded to DELAYED/2"),
+        "{out}"
+    );
+    assert!(out.contains("Control: tag -1 + pending\n"), "{out}");
+    assert!(!out.contains("Attach: "), "{out}");
+
+    // Closed: its fix is in the archive, with nothing to wait for.
+    std::fs::write(dir.path().join("done"), "").unwrap();
+    let (_, out, _) = upload(&dir, &args);
+    assert!(!out.contains("Send this mail"), "{out}");
+    // The diff is still worth having, without touching the tags.
+    std::fs::remove_file(dir.path().join("diff-sent")).unwrap();
+    std::fs::write(dir.path().join("tags"), "ftbfs\n").unwrap();
+    let (_, out, _) = upload(&dir, &args);
+    assert!(out.contains("Attach: "), "{out}");
+    assert!(!out.contains("Control:"), "{out}");
+    std::fs::remove_file(dir.path().join("done")).unwrap();
+
+    // Tagged pending, and no telling what else: left to the packager.
+    std::fs::write(dir.path().join("tags"), "pending\n").unwrap();
+    std::fs::write(dir.path().join("log-fail"), "").unwrap();
+    let (_, out, _) = upload(&dir, &args);
+    assert!(
+        out.contains("check whether #1145454 has the diff of libdeflate 1.25-1.1"),
+        "{out}"
+    );
+    assert!(!out.contains("Send this mail"), "{out}");
+}
+
+#[test]
+fn a_diff_that_cannot_be_made_leaves_the_rest_of_the_mail() {
+    let args = ["--upload-target", "ftp-master", "--delayed", "2"];
+    let dir = nmu();
+    let without = |why: &str| {
+        let (ok, out, _) = upload(&dir, &args);
+        assert!(ok, "{out}");
+        assert!(out.contains(why), "{out}");
+        assert!(out.contains("Control: tag -1 + pending\n"), "{out}");
+        assert!(!out.contains("Attach: "), "{out}");
+        assert!(!dir.path().join(DIFF).exists());
+    };
+    let flag = |name: &str| dir.path().join(name);
+    std::fs::write(flag("debdiff-fail"), "").unwrap();
+    without("debdiff failed (exit 255)");
+    std::fs::remove_file(flag("debdiff-fail")).unwrap();
+    std::fs::write(flag("debdiff-same"), "").unwrap();
+    without("debdiff found no difference");
+    std::fs::remove_file(flag("debdiff-same")).unwrap();
+    std::fs::write(flag("debsnap-fail"), "").unwrap();
+    without("debsnap failed (exit 2), and ");
+
+    // A file in the way of the diff costs only the diff.
+    std::fs::remove_file(flag("debsnap-fail")).unwrap();
+    std::fs::create_dir(flag(DIFF)).unwrap();
+    let (_, out, calls) = upload(&dir, &[&args[..], &["--yes"]].concat());
+    assert!(out.contains("the diff could not be made ("), "{out}");
+    assert!(out.contains("Send this mail"), "{out}");
+    assert!(calls.contains("glab mr note create 7"), "{calls}");
+    std::fs::remove_dir(flag(DIFF)).unwrap();
+    std::fs::write(flag("no-snapshot-1.25-1"), "").unwrap();
+    without("snapshot.debian.org has none of the earlier versions");
+    std::fs::remove_file(flag("no-snapshot-1.25-1")).unwrap();
+    std::fs::write(flag("debsnap-partial"), "").unwrap();
+    without("debsnap did not fetch gone.tar.xz, and ");
+    std::fs::remove_file(flag("debsnap-partial")).unwrap();
+    // A diff made earlier outlives a failure.
+    std::fs::write(flag(DIFF), "earlier").unwrap();
+    std::fs::write(flag("debdiff-fail"), "").unwrap();
+    upload(&dir, &args);
+    assert_eq!(std::fs::read_to_string(flag(DIFF)).unwrap(), "earlier");
+    std::fs::remove_file(flag("debdiff-fail")).unwrap();
+    std::fs::remove_file(flag(DIFF)).unwrap();
+    std::fs::write(flag("debsnap-fail"), "").unwrap();
+
+    // The replaced version beside the repository does instead.
+    let old = flag("libdeflate_1.25-1.dsc");
+    std::fs::write(&old, "").unwrap();
+    let (_, out, _) = upload(&dir, &args);
+    assert!(
+        out.contains("note: debsnap failed (exit 2); using "),
+        "{out}"
+    );
+    assert!(out.contains("Attach: "), "{out}");
+    std::fs::remove_file(flag(DIFF)).unwrap();
+
+    std::fs::remove_file(flag("libdeflate_1.25-1.1.dsc")).unwrap();
+    without("libdeflate_1.25-1.1.dsc is not there");
+
+    // Tagged pending as well: nothing is left to say.
+    std::fs::write(flag("tags"), "pending\n").unwrap();
+    let (_, out, _) = upload(&dir, &args);
+    assert!(!out.contains("Send this mail"), "{out}");
+}
+
+#[test]
+fn merged_bugs_share_a_mail() {
+    let dir = nmu();
+    std::fs::write(dir.path().join("merged"), "").unwrap();
+    let changelog = dir.path().join("libdeflate/debian/changelog");
+    let text = std::fs::read_to_string(&changelog).unwrap();
+    std::fs::write(&changelog, text.replace("#1145454)", "#1145454, #2)")).unwrap();
+    let (ok, out, _) = upload(&dir, &["--upload-target", "ftp-master", "--delayed", "2"]);
+    assert!(ok, "{out}");
+    assert_eq!(out.matches("Send this mail").count(), 1, "{out}");
+    assert!(
+        out.contains("#2 is merged with #1145454, whose mail covers it"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_cancelled_nmu_is_not_what_the_diff_starts_from() {
+    let dir = nmu();
+    let changelog = dir.path().join("libdeflate/debian/changelog");
+    let text = std::fs::read_to_string(&changelog).unwrap();
+    let next = text.split("\n\nlibdeflate").next().unwrap();
+    let next = next.replace("1.25-1.1", "1.25-1.2");
+    std::fs::write(&changelog, format!("{next}\n\n{text}")).unwrap();
+    for file in [
+        "libdeflate_1.25-1.2.dsc",
+        "libdeflate_1.25-1.2_source.changes",
+        "no-snapshot-1.25-1.1",
+    ] {
+        std::fs::write(dir.path().join(file), "").unwrap();
+    }
+    let (ok, out, _) = upload(
+        &dir,
+        &["--upload-target", "ftp-master", "--delayed", "none"],
+    );
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("snapshot.debian.org has no libdeflate 1.25-1.1; trying"),
+        "{out}"
+    );
+    assert!(
+        out.contains("The diff from 1.25-1 to 1.25-1.2 is in "),
+        "{out}"
+    );
+
+    // Whether it was accepted can't be told: no diff rather than one
+    // that leaves out most of the change.
+    std::fs::write(dir.path().join("debsnap-fail"), "").unwrap();
+    let args = ["--upload-target", "ftp-master", "--delayed", "none"];
+    let (_, out, _) = upload(&dir, &args);
+    assert!(
+        out.contains("accepted 1.25-1.1, an NMU, is unknown"),
+        "{out}"
+    );
+    assert!(!out.contains("Attach: "), "{out}");
+}
+
+#[test]
+fn a_closed_bug_still_gets_the_diff_once_the_upload_left_the_queue() {
+    let dir = nmu();
+    std::fs::write(dir.path().join("queue-empty"), "").unwrap();
+    std::fs::write(dir.path().join("done"), "").unwrap();
+    let args = ["--upload-target", "ftp-master", "--delayed", "2"];
+    // Something else closed it: the upload may not be listed yet.
+    let (_, out, _) = upload(&dir, &args);
+    assert!(!out.contains("Send this mail"), "{out}");
+
+    std::fs::write(dir.path().join("accepted"), "").unwrap();
+    let (ok, out, _) = upload(&dir, &args);
+    assert!(ok, "{out}");
+    assert!(out.contains("Attach: "), "{out}");
+    assert!(!out.contains("), fixing this bug, to"), "{out}");
+    assert!(!out.contains("reaches the archive"), "{out}");
+    assert!(!out.contains("Control:"), "{out}");
+
+    // Reopened since: this upload didn't settle it.
+    std::fs::remove_file(dir.path().join("done")).unwrap();
+    let (_, out, _) = upload(&dir, &args);
+    assert!(!out.contains("Send this mail"), "{out}");
+    std::fs::write(dir.path().join("done"), "").unwrap();
+
+    // The same when the queue isn't asked.
+    let (_, out, _) = upload(&dir, &["--upload-target", "ftp-master", "--delayed", "0"]);
+    assert!(out.contains("Attach: "), "{out}");
+    assert!(!out.contains("reaches the archive"), "{out}");
+
+    // It may have it: its log can't tell.
+    std::fs::write(dir.path().join("log-fail"), "").unwrap();
+    let (_, out, _) = upload(&dir, &args);
+    assert!(out.contains("check whether #1145454 has"), "{out}");
+    assert!(!out.contains("Send this mail"), "{out}");
 }
 
 #[test]
@@ -307,8 +561,10 @@ fn delayed_none_uploads_an_nmu_straight_away() {
     );
     assert!(ok, "{out}");
     assert_eq!(calls.trim(), format!("dput ftp-master {CHANGES}"));
-    // In the archive already: no DELAYED mail, only the note.
-    assert!(!out.contains("Send this mail"), "{out}");
+    // In the archive already: the diff, with nothing pending, and the
+    // note.
+    assert!(out.contains("fixing this bug. The\n"), "{out}");
+    assert!(!out.contains("Control:"), "{out}");
     assert!(!out.contains("DELAYED/"), "{out}");
     assert!(
         out.contains("non-maintainer upload of libdeflate 1.25-1.1, closing"),
@@ -329,6 +585,14 @@ fn a_dry_run_notes_the_question_it_would_ask() {
 
     let (ok, out, _) = upload(&dir, &["--dry-run", "--delayed", "5"]);
     assert!(ok, "{out}");
+    assert!(out.contains("debsnap -d "), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.contains("$ mv -T ") && l.ends_with(DIFF)),
+        "{out}"
+    );
+    assert!(out.contains(" --attach "), "{out}");
+    assert!(!dir.path().join(DIFF).exists());
     assert!(out.contains("glab mr list -R"), "{out}");
     assert!(out.contains("glab mr note create '<iid>' -R"), "{out}");
     assert!(
@@ -457,7 +721,7 @@ fn failed_queries_and_posts_are_warnings_not_failures() {
         &["--upload-target", "ftp-master", "--delayed", "2", "--yes"],
     );
     assert!(ok, "{out}");
-    assert!(out.contains("bts status failed (exit 2)"), "{out}");
+    assert!(out.contains("bts failed (exit 2)"), "{out}");
     // The tags are unknown, so the mail is offered anyway.
     assert!(out.contains("Send this mail"), "{out}");
     assert!(out.contains("posting the note on https://"), "{out}");

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### dbranch sends the diff of an NMU to the bugs it closes
+
+After a non-maintainer upload, `dbranch update` prepared a mail telling
+each closed bug that the fix waits in DELAYED, but not the diff of the
+upload, which the Developer's Reference asks for as well. The packager
+had to run `nmudiff`, which needs the replaced version's source package
+and, on a machine that can't send mail itself, pastes the diff into the
+mail's body, where a mail client can damage it. The follow-up (also
+`--stage notify`) now makes the diff and attaches it to the same mail,
+unless you sent one for this version already.
+
+An NMU uploaded with no delay now gets this mail too, and so does a bug
+tagged pending that has no diff yet; before, both got none. A closed
+bug is no longer offered the mail about the delay. This adds a `curl` of
+the bugs' logs to the follow-up, and needs `debsnap` and `debdiff`, both
+in `devscripts`; without them, a note says so and only the mail about
+the delay is offered (Resolves #325).
+
 ### dbranch recommends how long an NMU should wait in DELAYED
 
 `dbranch update --stage upload` asked how long a non-maintainer upload

@@ -25,6 +25,9 @@ pub struct Message {
     /// When the tracker received it, in seconds since the epoch.
     pub received: i64,
     pub from: Person,
+    pub subject: String,
+    /// The file names of its attachments.
+    pub attachments: Vec<String>,
 }
 
 /// A bug as the tracker has it.
@@ -42,8 +45,8 @@ pub struct Bug {
     /// people reply to as well.
     pub merged: Vec<u32>,
     /// The messages in its log and those of the bugs merged with it,
-    /// oldest first, without its own report and the tracker's own
-    /// records; `None` when one of the logs could not be read.
+    /// oldest first, without the tracker's own records; `None` when one
+    /// of the logs could not be read.
     pub messages: Option<Vec<Message>>,
 }
 
@@ -74,6 +77,18 @@ impl std::fmt::Display for Person {
 }
 
 impl Bug {
+    /// The messages that answer its report: all but the report itself.
+    /// `None` when its log could not be read.
+    pub fn replies(&self) -> Option<impl DoubleEndedIterator<Item = &Message>> {
+        let own_report = |m: &&Message| m.report && m.bug == self.number;
+        Some(
+            self.messages
+                .as_ref()?
+                .iter()
+                .filter(move |m| !own_report(m)),
+        )
+    }
+
     /// Whether its severity keeps the package out of a release.
     pub fn is_release_critical(&self) -> bool {
         matches!(self.severity.as_str(), "serious" | "grave" | "critical")
@@ -151,7 +166,6 @@ pub fn add_logs(bugs: &mut [Bug], numbers: &[u32], out: &str) {
             .collect();
         bug.messages = messages.map(|logs| {
             let mut all = logs.concat();
-            all.retain(|m| !(m.report && m.bug == bug.number));
             all.sort_by_key(|m| m.received);
             all
         });
@@ -229,14 +243,18 @@ const TRACKER: &str = "owner@bugs.debian.org";
 /// The messages in `bug`'s log, from its lines: the report, then what
 /// people sent to it.
 fn parse_log(bug: u32, lines: &[&str]) -> Vec<Message> {
-    let starts = lines
+    let starts: Vec<(usize, i64)> = lines
         .iter()
         .enumerate()
-        .filter_map(|(at, line)| Some((at, envelope_date(line)?)));
+        .filter_map(|(at, line)| Some((at, envelope_date(line)?)))
+        .collect();
     starts
+        .iter()
         .enumerate()
-        .filter_map(|(nth, (at, received))| {
-            let mut from = person(&from_header(&lines[at + 1..]));
+        .filter_map(|(nth, &(at, received))| {
+            let end = starts.get(nth + 1).map_or(lines.len(), |(next, _)| *next);
+            let message = &lines[at + 1..end];
+            let mut from = person(&header(message, "From"));
             from.name = decode_words(&from.name);
             let people = !from.address.is_empty() && from.address != TRACKER;
             people.then_some(Message {
@@ -244,6 +262,8 @@ fn parse_log(bug: u32, lines: &[&str]) -> Vec<Message> {
                 report: nth == 0,
                 received,
                 from,
+                subject: decode_words(&header(message, "Subject")),
+                attachments: attachments(message),
             })
         })
         .collect()
@@ -335,9 +355,41 @@ fn envelope_date(line: &str) -> Option<i64> {
         .map(|d| d.and_utc().timestamp())
 }
 
-/// The `From:` header of the message whose headers `lines` start with,
-/// with its continuation lines.
-fn from_header(lines: &[&str]) -> String {
+/// The names of the files attached to a message, from the
+/// `Content-Disposition:` header of each of its parts.
+fn attachments(message: &[&str]) -> Vec<String> {
+    let named = |(at, line): (usize, &&str)| {
+        let name = "Content-Disposition";
+        let start = line.get(..name.len())?;
+        if !start.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        file_name(&header(&message[at..], name))
+    };
+    message.iter().enumerate().filter_map(named).collect()
+}
+
+/// The `filename` a `Content-Disposition` value gives, plain, quoted, or
+/// percent-encoded after its character set (`filename*=UTF-8''a%2Bb`).
+fn file_name(value: &str) -> Option<String> {
+    let parameter = |p: &str| {
+        let (key, value) = p.split_once('=')?;
+        let value = value.trim().trim_matches('"');
+        match key.trim().to_ascii_lowercase().as_str() {
+            "filename" => Some(value.to_string()),
+            "filename*" => {
+                let encoded = value.rsplit('\'').next()?.replace('_', "=5F");
+                String::from_utf8(decode_q(&encoded.replace('%', "="))?).ok()
+            }
+            _ => None,
+        }
+    };
+    value.split(';').find_map(parameter)
+}
+
+/// The header `wanted` of the message or part whose headers `lines`
+/// start with, with its continuation lines.
+fn header(lines: &[&str], wanted: &str) -> String {
     let mut value = String::new();
     let mut inside = false;
     for line in lines.iter().take_while(|l| !l.is_empty()) {
@@ -352,7 +404,7 @@ fn from_header(lines: &[&str]) -> String {
             break;
         }
         if let Some((name, rest)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("From")
+            && name.eq_ignore_ascii_case(wanted)
         {
             inside = true;
             value.push_str(rest.trim());
@@ -468,6 +520,51 @@ Cut sh
     }
 
     #[test]
+    fn subjects_and_attachments_are_read_per_message() {
+        // The shape of an NMU's mail from Evolution, and of a name that
+        // needs encoding; a folded subject, and a part with no name.
+        let log = "\
+From a@example.org Fri Nov 13 22:06:39 2026
+Subject: libdeflate: diff for NMU
+ version 1.25-1.1
+From: A <a@example.org>
+Content-Type: multipart/mixed; boundary=\"x\"
+
+--x
+Content-Type: text/plain
+
+See Content-Disposition: attachment; filename=\"prose.diff\"
+--x
+Content-Disposition: attachment; filename=\"libdeflate_1.25-1.1.debdiff\"
+Content-Type: text/x-patch; name=\"other\"
+
+--x
+content-disposition: attachment;
+ filename*=UTF-8''a_1.0%2Bds-1.1.diff
+
+--x
+Content-Disposition: inline
+
+From b@example.org Fri Nov 13 22:07:39 2026
+From: B <b@example.org>
+
+x
+";
+        let messages = parse_log(1, &log.lines().collect::<Vec<_>>());
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0].subject,
+            "libdeflate: diff for NMU version 1.25-1.1"
+        );
+        assert_eq!(
+            messages[0].attachments,
+            ["libdeflate_1.25-1.1.debdiff", "a_1.0+ds-1.1.diff"]
+        );
+        assert_eq!(messages[1].subject, "");
+        assert!(messages[1].attachments.is_empty());
+    }
+
+    #[test]
     fn a_merged_bugs_messages_count_for_the_bug() {
         let status = "bug_num\t1\nseverity\tserious\ndate\t1\ndone\t\nmergedwith\t2 3\n\n\
                       bug_num\t2\nseverity\tserious\ndate\t1\ndone\tX <x@y>\nmergedwith\t\n";
@@ -494,16 +591,18 @@ Cut sh
             let messages = bug.messages.iter().flatten();
             messages.map(|m| m.from.name.clone()).collect()
         };
-        // Without its own report, but with those of the merged bugs.
-        assert_eq!(names(&bugs[0]), ["R", "R", "a", "a", "b"]);
-        let first = &bugs[0].messages.as_ref().unwrap()[0];
-        assert_eq!((first.bug, first.report), (2, true));
-        assert_eq!(names(&bugs[1]), ["a"]);
+        assert_eq!(names(&bugs[0]), ["R", "R", "R", "a", "a", "b"]);
+        // Its own report is no reply, but those of the merged bugs are.
+        let replies: Vec<&Message> = bugs[0].replies().unwrap().collect();
+        assert_eq!(replies.len(), 5);
+        assert_eq!((replies[0].bug, replies[0].report), (2, true));
+        assert_eq!(names(&bugs[1]), ["R", "a"]);
         // One of them not read: the bug's log isn't known in full.
         let cut = [day(8), day(1), log(1, "c", 28)].concat();
         add_logs(&mut bugs, &numbers, &cut);
         assert_eq!(bugs[0].messages, None);
-        assert_eq!(names(&bugs[1]), ["a"]);
+        assert!(bugs[0].replies().is_none());
+        assert_eq!(names(&bugs[1]), ["R", "a"]);
         add_logs(&mut bugs, &numbers, "");
         assert_eq!(bugs[1].messages, None);
     }
