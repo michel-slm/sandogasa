@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### dbranch find-nmu lists release-critical bugs that may suit an NMU
+
+Choosing a bug to fix with a non-maintainer upload meant running
+`rc-alert`, which only covers installed packages, and then looking up
+each bug's age, tags and package by hand. `dbranch find-nmu` lists the
+open release-critical bugs that affect both testing and unstable, from
+the Ultimate Debian Database (UDD), in one request. The bug longest
+without activity comes first, with its package's last upload, popcon
+count, planned removal from testing and key package status.
+
+It leaves out and counts bugs that are tagged `moreinfo`, `patch`,
+`pending`, `security` or `wontfix`, or have an upload waiting in
+DELAYED; `--include` lists them. Bugs reported in the last 7 days and
+packages outside main are left out too, without a count. `--ftbfs` and
+`--installed` narrow the list, and `--json` prints it as JSON. It needs
+`curl` and `debian-distro-info` (Refs #398).
+
 ### dbranch sends the diff of an NMU to the bugs it closes
 
 After a non-maintainer upload, `dbranch update` prepared a mail telling

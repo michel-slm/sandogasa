@@ -934,6 +934,26 @@ the upload is in DELAYED.
     commands file to ftp.upload.debian.org" and crashes for want of a
     command.
 
+### Finding a bug for an NMU (`candidates.rs`)
+
+`find-nmu` makes one request to UDD's bug search
+(`https://udd.debian.org/bugs/?format=json`), seen on 2026-12-24:
+
+- UDD ignores a filter or a value it doesn't know, without an error:
+  `claimed=bogus` returned the same bugs as no `claimed`, and
+  `release=duke_and_sid` slightly more than `forky_and_sid`. So
+  whatever the answer shows (tags, `deferred`) is filtered here, which
+  also gives the counts, and only the rest in the request.
+- `release=<testing>_and_sid` leaves out packages that are only in
+  unstable, although such a bug can say `affects_testing: true`
+  (antimony, openqa-server). The codename comes from
+  `debian-distro-info --testing`.
+- Titles are encoded as UTF-8 two or three times (sway's and
+  weechat's three); `undo_extra_utf8` undoes it.
+- `source` can name several packages, separated by commas.
+- `autormtime` is always set; only `autormdate` says that a removal is
+  planned. `whykey` is empty unless it is a key package.
+
 ### Debusine uploads (`--debusine`)
 
 Uploading to a [Debusine personal

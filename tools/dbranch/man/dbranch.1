@@ -205,6 +205,64 @@ Run in this package working directory
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
+.SS dbranch find-nmu
+\fBdbranch find\-nmu\fR [\fB\-\-dry\-run\fR] [\fB\-\-explain\fR] [\fB\-\-ftbfs\fR] [\fB\-\-include\fR] [\fB\-\-installed\fR] [\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR]
+.PP
+List the open release\-critical bugs that affect both testing and
+unstable, to choose one to fix with a non\-maintainer upload (NMU).
+They come from UDD, the Ultimate Debian Database
+(https://udd.debian.org/bugs/), in one request. The bug longest without
+activity comes first, with its severity, the package\*(Aqs last upload and
+popcon count, the day it leaves testing, and whether it is a key
+package.
+Bugs that already have a fix or an answer are left out and counted;
+\-\-include lists them.
+The order is no recommendation. Whether an NMU is welcome is in the
+bug\*(Aqs log: read it, and ask the maintainer, before starting on one.
+Writes nothing.
+.TP
+\fB\-\-dry\-run\fR
+Print the queries without running them (a tutorial)
+.TP
+\fB\-\-explain\fR
+Run, but narrate each step + command first (follow along)
+.TP
+\fB\-\-ftbfs\fR
+Only bugs tagged ftbfs (the package fails to build)
+.TP
+\fB\-\-include\fR \fI<KIND>\fR
+Also list these kinds of bugs (repeatable or CSV)
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+deferred: With an upload waiting in DELAYED
+.IP \(bu 2
+moreinfo: Tagged moreinfo: waiting for an answer from the reporter
+.IP \(bu 2
+new: Reported in the last 7 days, the maintainer\*(Aqs to look at first
+.IP \(bu 2
+non\-main: In a package outside main
+.IP \(bu 2
+patch: Tagged patch: someone has a fix
+.IP \(bu 2
+pending: Tagged pending: a fix is on its way
+.IP \(bu 2
+security: Tagged security: the security team\*(Aqs to coordinate
+.IP \(bu 2
+wontfix: Tagged wontfix: the maintainer decided against a fix
+.RE
+.TP
+\fB\-\-installed\fR
+Only bugs in packages installed on this machine
+.TP
+\fB\-\-json\fR
+Print the bugs as JSON
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
 .SS dbranch fixup
 \fBdbranch fixup\fR [\fB\-\-dry\-run\fR] [\fB\-\-explain\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-remote\fR] [\fB\-C\fR|\fB\-\-repo\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIBRANCH\fR]
 .PP

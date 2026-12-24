@@ -574,7 +574,7 @@ fn top_entry(changelog: &str) -> Vec<&str> {
 const DAY: i64 = 24 * 60 * 60;
 
 /// A number of seconds as an age in days.
-fn ago(seconds: i64) -> String {
+pub(crate) fn ago(seconds: i64) -> String {
     match seconds / DAY {
         ..=0 => "less than a day ago".to_string(),
         1 => "1 day ago".to_string(),

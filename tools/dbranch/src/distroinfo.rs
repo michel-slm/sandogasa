@@ -30,18 +30,27 @@ pub fn debian_major(codename: &str) -> Result<Option<u32>, Box<dyn std::error::E
     Ok(parse_major(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// The codename of Debian's testing (`debian-distro-info --testing`).
+pub fn debian_testing() -> Result<String, Box<dyn std::error::Error>> {
+    let codenames = query("debian-distro-info", &["--testing"])?;
+    let first = codenames.into_iter().next();
+    first.ok_or_else(|| "debian-distro-info --testing names no release".into())
+}
+
 /// Every Ubuntu release codename (`ubuntu-distro-info --all`), in
 /// release order (oldest first) — the bulk rebuild uses this order to
 /// process branches newest-first.
 pub fn all_codenames() -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    query(&["--all"])
+    query("ubuntu-distro-info", &["--all"])
 }
 
 /// Currently supported codenames (`ubuntu-distro-info --supported`),
 /// which includes the in-development release. The complement (within
 /// [`all_codenames`]) is end-of-life.
 pub fn supported_codenames() -> Result<HashSet<String>, Box<dyn std::error::Error>> {
-    Ok(query(&["--supported"])?.into_iter().collect())
+    Ok(query("ubuntu-distro-info", &["--supported"])?
+        .into_iter()
+        .collect())
 }
 
 #[cfg(test)]
@@ -68,14 +77,14 @@ fn command(program: &str) -> Command {
     Command::new(program)
 }
 
-fn query(args: &[&str]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let out = command("ubuntu-distro-info")
+fn query(program: &str, args: &[&str]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let out = command(program)
         .args(args)
         .output()
-        .map_err(|e| format!("ubuntu-distro-info not available (install: distro-info): {e}"))?;
+        .map_err(|e| format!("{program} not available (install: distro-info): {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "ubuntu-distro-info {} failed: {}",
+            "{program} {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
         )
@@ -153,6 +162,20 @@ mod tests {
         no_stand_ins();
         assert_eq!(trixie, Some(13));
         assert_eq!(sid, None);
+    }
+
+    #[test]
+    fn testing_is_the_codename_debian_distro_info_gives() {
+        let _dir = stand_ins(&[(
+            "debian-distro-info",
+            r#"case "$1" in --testing) echo forky ;; *) exit 1 ;; esac"#,
+        )]);
+        let testing = debian_testing().unwrap();
+        let _dir = stand_ins(&[("debian-distro-info", "true")]);
+        let nothing = debian_testing().unwrap_err().to_string();
+        no_stand_ins();
+        assert_eq!(testing, "forky");
+        assert!(nothing.contains("names no release"), "{nothing}");
     }
 
     #[test]

@@ -1577,7 +1577,7 @@ fn without_trace_prefix(line: &str) -> &str {
 
 /// `text` without ANSI escape sequences (ESC `[` parameters, then a
 /// final letter).
-fn without_ansi(text: &str) -> String {
+pub(crate) fn without_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {

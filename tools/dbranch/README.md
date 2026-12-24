@@ -167,6 +167,7 @@ stages you run need:
   Authenticate to the instance the repo lives on first:
   `glab auth login --hostname salsa.debian.org` (glab keeps a separate
   token per host, so a gitlab.com login alone won't do)
+- `curl` and `debian-distro-info` (`distro-info`) — `find-nmu`
 - `debusine-client` — only for `--debusine` uploads; it provides the
   `debusine.debian.net` dput profile and the `debusine setup`
   authentication
@@ -182,6 +183,8 @@ dbranch clone <url> [<dir>] [--upstream-version <v>]
     [--from-upstream-packaging | --fresh]
     [--salsa <namespace>] [--mr] [--mrconfig <path>]
     [--dry-run] [--explain] [--quiet]
+dbranch find-nmu [--ftbfs] [--installed] [--include <kind>,...] [--json]
+    [--dry-run] [--explain]
 dbranch fixup [<branch>...] [-C <dir>] [--remote <name>]
     [--dry-run] [--explain] [--quiet]
 dbranch rebuild [<branch>...] [--stage <list>] [-C <dir>]
@@ -451,7 +454,42 @@ Both `rebuild` and `update` write the changelog entry at `medium`
 urgency; pass `--urgency <level>` (e.g. `--urgency high`) to override —
 useful for a security upload.
 
-Run it from the package's git working tree **with the Debian branch
+`find-nmu` lists open release-critical bugs, to choose one to fix with
+a non-maintainer upload (NMU). It covers the bugs that affect both
+testing and unstable, from the
+[Ultimate Debian Database](https://udd.debian.org/bugs/) (UDD), and
+needs no packaging repository:
+
+```
+$ dbranch find-nmu --ftbfs
+...
+#1157958 rrdtool: FTBFS 1.9.0-2.1 on non-32bit arch (e.g. amd64)
+    serious, last activity 7 days ago, last upload 2026-03-08, popcon 8882
+    leaves testing on 2027-01-30; tags: ftbfs
+```
+
+The bug longest without activity comes first. A key package is marked
+as one, with what makes it so; testing's automatic removals skip those.
+The order is no recommendation: whether an NMU is welcome is in the
+bug's log.
+
+These bugs are left out, with a count at the end, unless `--include`
+names their kind:
+
+- `deferred`: an upload waits in DELAYED
+- `moreinfo`: tagged `moreinfo`
+- `patch`: tagged `patch`
+- `pending`: tagged `pending`
+- `security`: tagged `security`
+- `wontfix`: tagged `wontfix`
+
+So are two more, without a count: `new`, bugs reported in the last 7
+days, and `non-main`, packages outside main. `--ftbfs` keeps only bugs
+tagged `ftbfs` (the package fails to build), `--installed` only those in
+packages installed on this machine, and `--json` prints the list as
+JSON.
+
+Run `rebuild` from the package's git working tree **with the Debian branch
 checked out** (e.g. `master` or `debian/unstable`) — that branch is
 the merge source. (Use `--source <branch>` to merge from a specific
 branch instead, so you needn't check it out first.) Name the PPA

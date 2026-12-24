@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+use dbranch::candidates::{self, FindOptions, Kind};
 use dbranch::plan;
 use dbranch::rebuild::{self, ChrootRefresh, Options, UpdateOptions};
 use dbranch::ui::Ui;
@@ -253,6 +254,46 @@ mean nothing.")]
         /// Run in this package working directory.
         #[arg(short = 'C', long, default_value = ".", value_name = "DIR")]
         repo: PathBuf,
+    },
+
+    /// List release-critical bugs that may suit an NMU.
+    #[command(long_about = "\
+List the open release-critical bugs that affect both testing and
+unstable, to choose one to fix with a non-maintainer upload (NMU).
+They come from UDD, the Ultimate Debian Database
+(https://udd.debian.org/bugs/), in one request. The bug longest without
+activity comes first, with its severity, the package's last upload and
+popcon count, the day it leaves testing, and whether it is a key
+package.
+Bugs that already have a fix or an answer are left out and counted;
+--include lists them.
+The order is no recommendation. Whether an NMU is welcome is in the
+bug's log: read it, and ask the maintainer, before starting on one.
+Writes nothing.")]
+    FindNmu {
+        /// Print the queries without running them (a tutorial).
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Run, but narrate each step + command first (follow along).
+        #[arg(long)]
+        explain: bool,
+
+        /// Only bugs tagged ftbfs (the package fails to build).
+        #[arg(long)]
+        ftbfs: bool,
+
+        /// Also list these kinds of bugs (repeatable or CSV).
+        #[arg(long, value_enum, value_delimiter = ',', value_name = "KIND")]
+        include: Vec<Kind>,
+
+        /// Only bugs in packages installed on this machine.
+        #[arg(long)]
+        installed: bool,
+
+        /// Print the bugs as JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Fix up existing branch(es): gbp.conf, salsa-ci.yml, and on the
@@ -772,6 +813,28 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 quiet: false,
             };
             dbranch::dep3::run(&repo, print, &ui).map_err(Into::into)
+        }
+        Command::FindNmu {
+            dry_run,
+            explain,
+            ftbfs,
+            include,
+            installed,
+            json,
+        } => {
+            // As for `check`: no narration in a JSON document.
+            let ui = Ui {
+                explain: explain && !json,
+                dry_run,
+                quiet: json,
+            };
+            let opts = FindOptions {
+                include,
+                ftbfs,
+                installed,
+                json,
+            };
+            candidates::run(&opts, &ui)
         }
         Command::Fixup {
             branches,

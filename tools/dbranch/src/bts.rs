@@ -60,9 +60,7 @@ impl Person {
     }
 }
 
-/// The name, or the address without one, safe to print: both come from
-/// mail anyone can send, so characters that would drive the terminal
-/// or reorder the line are left out.
+/// The name, or the address without one, as [`printable`] text.
 impl std::fmt::Display for Person {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // A name left in RFC 2047 encoding reads worse than the address.
@@ -70,9 +68,7 @@ impl std::fmt::Display for Person {
             true => &self.address,
             false => &self.name,
         };
-        let reorders = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        let safe = shown.chars().filter(|c| !c.is_control() && !reorders(*c));
-        f.write_str(&safe.collect::<String>())
+        f.write_str(&printable(shown))
     }
 }
 
@@ -426,6 +422,17 @@ fn person(value: &str) -> Person {
     })
 }
 
+/// Text from a bug, which anyone can write, safe to print: color codes
+/// (a title pasted from a build log has them) and characters that would
+/// drive the terminal or reorder the line are left out.
+pub(crate) fn printable(text: &str) -> String {
+    let reorders = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    crate::plan::without_ansi(text)
+        .chars()
+        .filter(|c| !c.is_control() && !reorders(*c))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,7 +646,7 @@ x
             name: name.to_string(),
             address: address.to_string(),
         };
-        assert_eq!(spoof(&name, "x@y").to_string(), "[2K[1Aspoof");
+        assert_eq!(spoof(&name, "x@y").to_string(), "spoof");
         assert_eq!(spoof("", "x\u{1b}c\n@y").to_string(), "xc@y");
         assert_eq!(spoof("a\u{202e}b", "x@y").to_string(), "ab");
     }

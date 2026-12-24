@@ -8,6 +8,7 @@
 pub mod archiveorig;
 pub mod autopkgtest;
 pub mod bts;
+pub mod candidates;
 pub mod changelog;
 pub mod check;
 pub mod cite;
