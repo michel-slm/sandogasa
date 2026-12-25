@@ -167,7 +167,9 @@ stages you run need:
   Authenticate to the instance the repo lives on first:
   `glab auth login --hostname salsa.debian.org` (glab keeps a separate
   token per host, so a gitlab.com login alone won't do)
-- `curl` and `debian-distro-info` (`distro-info`) — `find-nmu`
+- `curl` and `debian-distro-info` (`distro-info`) — `find-nmu`; for a
+  bug's details also `bts` and `rmadison` (`devscripts`) and
+  `reverse-depends` (`ubuntu-dev-tools`)
 - `debusine-client` — only for `--debusine` uploads; it provides the
   `debusine.debian.net` dput profile and the `debusine setup`
   authentication
@@ -183,8 +185,9 @@ dbranch clone <url> [<dir>] [--upstream-version <v>]
     [--from-upstream-packaging | --fresh]
     [--salsa <namespace>] [--mr] [--mrconfig <path>]
     [--dry-run] [--explain] [--quiet]
-dbranch find-nmu [--ftbfs] [--installed] [--include <kind>,...] [--json]
-    [--dry-run] [--explain]
+dbranch find-nmu [--ftbfs] [--installed] [--include <kind>,...]
+    [--details] [--json] [--dry-run] [--explain]
+dbranch find-nmu <bug>... [--json] [--dry-run] [--explain]
 dbranch fixup [<branch>...] [-C <dir>] [--remote <name>]
     [--dry-run] [--explain] [--quiet]
 dbranch rebuild [<branch>...] [--stage <list>] [-C <dir>]
@@ -471,7 +474,9 @@ $ dbranch find-nmu --ftbfs
 The bug longest without activity comes first. A key package is marked
 as one, with what makes it so; testing's automatic removals skip those.
 The order is no recommendation: whether an NMU is welcome is in the
-bug's log.
+bug's log. The Developer's Reference has the rules, in
+[When and how to do an NMU](https://www.debian.org/doc/manuals/developers-reference/pkgs.html#nmu-guidelines),
+which the output links to as well.
 
 These bugs are left out, with a count at the end, unless `--include`
 names their kind:
@@ -488,6 +493,39 @@ days, and `non-main`, packages outside main. `--ftbfs` keeps only bugs
 tagged `ftbfs` (the package fails to build), `--installed` only those in
 packages installed on this machine, and `--json` prints the list as
 JSON.
+
+Name a bug to see what there is to judge it by, whatever its severity:
+
+```
+$ dbranch find-nmu 1118477
+#1118477 libtool: Needs to change the way it depends on automake
+    https://bugs.debian.org/1118477
+    serious, reported 429 days ago, last reply less than a day ago from Steven Robbins
+    14 replies, 1 from the maintainers (last 94 days ago from Alastair McKinstry)
+    marked as affecting 23 other packages
+    recommended NMU delay: 2 days, for only release-critical bugs older than 7 days (Steven Robbins wrote to #1118477 less than a day ago)
+        check for a fix in progress first: libtool's open merge requests
+    source package libtool:
+        maintainers: Alastair McKinstry
+        versions: 2.6.2-3 in testing, 2.6.2-3 in unstable
+        repository: https://salsa.debian.org/debian/libtool.git (debian/latest)
+            has 2.6.2-1, behind the archive's 2.6.2-3; 1 open merge request; CI: failed; checked 2026-12-20
+        needed by 513 source packages to build, 95 binary packages to run
+
+Before an NMU, read Developer's Reference 5.13.1, When and how to do an NMU (https://www.debian.org/doc/manuals/developers-reference/pkgs.html#nmu-guidelines).
+```
+
+It also names an upstream release newer than unstable's and a planned
+removal from testing. The delay is the one the Developer's Reference
+recommends for an NMU that fixes only this bug, going by its log alone,
+so the line below it names what else may hold a fix; `update` recommends one
+for the actual upload (see the `upload` stage). What could not be looked
+up is listed as `not known`. The repository's state is as of the date
+shown, when Debian's `vcswatch` last read it, and `Vcs-Git` can name one
+that is no longer used.
+
+`--details` looks up every listed bug this way, when the list has 20
+bugs or fewer. With `--json`, the details come beside the list.
 
 Run `rebuild` from the package's git working tree **with the Debian branch
 checked out** (e.g. `master` or `debian/unstable`) — that branch is

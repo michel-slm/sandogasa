@@ -174,6 +174,15 @@ const DEVREF_PATCHES: Citation = cite(Source::DevRef {
     label: "bpp-debian-patches",
 });
 
+/// When to do an NMU, and how long to give the maintainer: what
+/// `find-nmu` and an NMU's recommended delay rest on.
+pub const DEVREF_NMU: Citation = cite(Source::DevRef {
+    section: "5.13.1",
+    title: "When and how to do an NMU",
+    doc: "pkgs",
+    label: "nmu-guidelines",
+});
+
 const POLICY_COPYRIGHT: Citation = cite(Source::Policy {
     section: "12.5",
     title: "Copyright information",
@@ -707,7 +716,10 @@ mod tests {
         };
         let sections = crate::rstdoc::sections(std::path::Path::new(&root))
             .unwrap_or_else(|e| panic!("{var}={root}: {e}"));
-        mismatches(TABLE, &sections, claim)
+        let mut wrong = mismatches(TABLE, &sections, claim);
+        // Not a check's, so not in the table.
+        wrong.extend(mismatches(&[("nmu", &[DEVREF_NMU])], &sections, claim));
+        wrong
     }
 
     /// The Policy and Developer's Reference citations, against local

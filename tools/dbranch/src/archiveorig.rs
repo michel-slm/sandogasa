@@ -154,6 +154,20 @@ pub fn is_orig(name: &str, source: &str, upstream: &str) -> bool {
         .is_some_and(|c| ORIG_COMPRESSIONS.contains(&c))
 }
 
+/// The binary packages a `.dsc` names in its `Binary` field, which can
+/// go on over several lines.
+pub fn dsc_binaries(dsc: &str) -> Vec<String> {
+    let mut lines = dsc.lines().skip_while(|l| !l.starts_with("Binary:"));
+    let first = lines.next().unwrap_or_default();
+    let more = lines.take_while(|l| l.starts_with([' ', '\t']));
+    std::iter::once(first.trim_start_matches("Binary:"))
+        .chain(more)
+        .flat_map(|l| l.split(','))
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
 /// Every orig file a `.dsc` lists (tarball, components, signatures),
 /// with its SHA-256, sorted by name.
 pub fn dsc_origs(dsc: &str, source: &str, upstream: &str) -> Vec<Orig> {

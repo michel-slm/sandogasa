@@ -267,10 +267,27 @@ popcon count, the day it leaves testing, and whether it is a key
 package.
 Bugs that already have a fix or an answer are left out and counted;
 --include lists them.
+Name bugs to look those up in detail instead: who replied and when,
+the delay the Developer's Reference recommends, and for their source
+packages the versions, the state of the packaging repository, a newer
+upstream release, and how many packages need them. --details does so
+for the list, when it has 20 bugs or fewer.
 The order is no recommendation. Whether an NMU is welcome is in the
 bug's log: read it, and ask the maintainer, before starting on one.
 Writes nothing.")]
     FindNmu {
+        /// Bugs to look up in detail, instead of listing any (up to 20).
+        #[arg(
+            value_name = "BUG",
+            value_parser = parse_bug,
+            conflicts_with_all = ["details", "ftbfs", "include", "installed"]
+        )]
+        bugs: Vec<u32>,
+
+        /// Look up each listed bug in detail (20 bugs or fewer).
+        #[arg(long)]
+        details: bool,
+
         /// Print the queries without running them (a tutorial).
         #[arg(long)]
         dry_run: bool,
@@ -709,6 +726,12 @@ fn absolute_debs(debs: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A bug's number, with or without the `#`.
+fn parse_bug(value: &str) -> Result<u32, String> {
+    let number = value.strip_prefix('#').unwrap_or(value);
+    number.parse().map_err(|_| "not a bug number".to_string())
+}
+
 fn main() -> ExitCode {
     let cli = sandogasa_cli::parse_with_defaults::<Cli>(env!("CARGO_PKG_NAME"));
     match run(cli.command) {
@@ -815,6 +838,8 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             dbranch::dep3::run(&repo, print, &ui).map_err(Into::into)
         }
         Command::FindNmu {
+            bugs,
+            details,
             dry_run,
             explain,
             ftbfs,
@@ -832,6 +857,8 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 include,
                 ftbfs,
                 installed,
+                bugs,
+                details,
                 json,
             };
             candidates::run(&opts, &ui)

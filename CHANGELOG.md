@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### dbranch find-nmu looks up a bug in detail
+
+A release-critical bug that `dbranch find-nmu` lists still had to be
+looked up with several tools to tell whether an NMU suits it.
+`dbranch find-nmu <bug>` now shows who replied and when, the delay the
+Developer's Reference recommends, and for the bug's source package:
+
+- its maintainers, and its versions in testing, unstable and
+  experimental
+- whether the packaging repository matches the archive, its open merge
+  requests and its last CI result
+- a newer upstream release, and a planned removal from testing
+- how many packages need it, to build and to run
+
+`--details` does the same for the list, when it has 20 bugs or fewer. A
+look-up that fails is named as not known rather than failing the run.
+The list, a bug's details and `update`'s recommended delay link to the
+Developer's Reference section the rules come from.
+This uses `bts`, `rmadison` (both in `devscripts`) and `reverse-depends`
+(in `ubuntu-dev-tools`) (Resolves #398).
+
 ### dbranch find-nmu lists release-critical bugs that may suit an NMU
 
 Choosing a bug to fix with a non-maintainer upload meant running

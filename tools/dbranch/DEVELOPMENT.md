@@ -954,6 +954,29 @@ the upload is in DELAYED.
 - `autormtime` is always set; only `autormdate` says that a removal is
   planned. `whykey` is empty unless it is a key package.
 
+A bug's details (`details.rs`) come from these, at most four queries at
+a time (`lookup::all`); a bug takes about 5 seconds, five about 8:
+
+- `bts status`, one query for all the bugs, and their logs, five to a
+  query, so a slow log only costs those beside it
+- `rmadison`, one query for all the source packages
+- UDD's maintainer dashboard (`https://udd.debian.org/dmd/?format=json`),
+  one query for all of them, for the newer upstream release and the
+  removal from testing. `upstream-status.json.cgi` has the former too,
+  but ignores a package name: 13 MB, 25 seconds.
+- `vcswatch`, one query per package. It compares the repository with the
+  archive's newest version, experimental's included, so one at
+  unstable's version can be `OLD` (grub2). It answers 404 with a page
+  for a package it doesn't have.
+- UDD's dashboard can lag behind the archive, so its newer upstream
+  release is only used when the version it names as unstable's is.
+- `reverse-depends -r sid` (its default is the host's development
+  release), two per package: `-b`, whose autopkgtest-only section is
+  left out, and `-R` (no Recommends), whose answer includes the
+  package's own binary packages
+- the package's `.dsc`, for the maintainers and those binary packages.
+  Its URL needs `rmadison`'s answer, so this is a second round.
+
 ### Debusine uploads (`--debusine`)
 
 Uploading to a [Debusine personal

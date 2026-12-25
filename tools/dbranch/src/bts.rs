@@ -48,6 +48,11 @@ pub struct Bug {
     /// oldest first, without the tracker's own records; `None` when one
     /// of the logs could not be read.
     pub messages: Option<Vec<Message>>,
+    pub title: String,
+    /// The source packages it is filed against, usually one.
+    pub sources: Vec<String>,
+    /// How many other packages it is marked as affecting.
+    pub affects: usize,
 }
 
 impl Person {
@@ -96,7 +101,10 @@ impl Bug {
 pub fn status_argv(bugs: &[u32]) -> Vec<String> {
     let mut v = vec!["bts".to_string(), "status".to_string()];
     v.extend(bugs.iter().map(u32::to_string));
-    v.push("fields:bug_num,severity,date,tags,originator,done,mergedwith".to_string());
+    v.push(
+        "fields:bug_num,severity,date,tags,originator,done,mergedwith,source,subject,affects"
+            .to_string(),
+    );
     v
 }
 
@@ -104,6 +112,11 @@ pub fn status_argv(bugs: &[u32]) -> Vec<String> {
 /// block of `field<TAB>value` lines; one without a severity or a date
 /// is left out.
 pub fn parse_status(status: &str) -> Vec<Bug> {
+    /// A field's values, separated by commas, spaces or both.
+    fn list(value: Option<&str>) -> impl Iterator<Item = &str> {
+        let value = value.unwrap_or_default();
+        value.split([',', ' ']).filter(|v| !v.is_empty())
+    }
     status
         .split("\n\n")
         .filter_map(|block| {
@@ -131,6 +144,13 @@ pub fn parse_status(status: &str) -> Vec<Bug> {
                     .filter_map(|n| n.parse().ok())
                     .collect(),
                 messages: None,
+                title: field("subject").unwrap_or_default().to_string(),
+                // Names only: they go into other tools' arguments.
+                sources: list(field("source"))
+                    .filter(|s| is_package_name(s))
+                    .map(String::from)
+                    .collect(),
+                affects: list(field("affects")).count(),
             })
         })
         .collect()
@@ -422,6 +442,12 @@ fn person(value: &str) -> Person {
     })
 }
 
+/// Whether `name` is a package name as Policy 5.6.1 has it.
+fn is_package_name(name: &str) -> bool {
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    name.starts_with(plain) && name.chars().all(|c| plain(c) || "+-.".contains(c))
+}
+
 /// Text from a bug, which anyone can write, safe to print: color codes
 /// (a title pasted from a build log has them) and characters that would
 /// drive the terminal or reorder the line are left out.
@@ -446,7 +472,7 @@ mod tests {
                 "status",
                 "1",
                 "2",
-                "fields:bug_num,severity,date,tags,originator,done,mergedwith"
+                "fields:bug_num,severity,date,tags,originator,done,mergedwith,source,subject,affects"
             ]
         );
         // As devscripts 2.26.15 prints it.
@@ -665,5 +691,15 @@ x
         assert_eq!(listed[1].to_string(), "B");
         assert_eq!(person("=?UTF-8?B?VG9t?= <t@x>").to_string(), "t@x");
         assert_eq!(person("t@x (Tom)").to_string(), "t@x");
+    }
+
+    #[test]
+    fn a_bug_names_its_sources_and_what_it_affects() {
+        let status = "bug_num\t1\nseverity\tserious\ndate\t1\nsubject\ta: b\tc\n\
+                      source\topenqa, openqa-server,-x,A b;c\naffects\tsrc:a,src:b\n";
+        let bug = parse_status(status).remove(0);
+        assert_eq!(bug.title, "a: b\tc");
+        assert_eq!(bug.sources, ["openqa", "openqa-server"]);
+        assert_eq!(bug.affects, 2);
     }
 }

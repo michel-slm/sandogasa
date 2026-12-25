@@ -206,7 +206,7 @@ Run in this package working directory
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
 .SS dbranch find-nmu
-\fBdbranch find\-nmu\fR [\fB\-\-dry\-run\fR] [\fB\-\-explain\fR] [\fB\-\-ftbfs\fR] [\fB\-\-include\fR] [\fB\-\-installed\fR] [\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR]
+\fBdbranch find\-nmu\fR [\fB\-\-details\fR] [\fB\-\-dry\-run\fR] [\fB\-\-explain\fR] [\fB\-\-ftbfs\fR] [\fB\-\-include\fR] [\fB\-\-installed\fR] [\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIBUG\fR]
 .PP
 List the open release\-critical bugs that affect both testing and
 unstable, to choose one to fix with a non\-maintainer upload (NMU).
@@ -217,9 +217,17 @@ popcon count, the day it leaves testing, and whether it is a key
 package.
 Bugs that already have a fix or an answer are left out and counted;
 \-\-include lists them.
+Name bugs to look those up in detail instead: who replied and when,
+the delay the Developer\*(Aqs Reference recommends, and for their source
+packages the versions, the state of the packaging repository, a newer
+upstream release, and how many packages need them. \-\-details does so
+for the list, when it has 20 bugs or fewer.
 The order is no recommendation. Whether an NMU is welcome is in the
 bug\*(Aqs log: read it, and ask the maintainer, before starting on one.
 Writes nothing.
+.TP
+\fB\-\-details\fR
+Look up each listed bug in detail (20 bugs or fewer)
 .TP
 \fB\-\-dry\-run\fR
 Print the queries without running them (a tutorial)
@@ -263,6 +271,9 @@ Print the bugs as JSON
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+[\fIBUG\fR]
+Bugs to look up in detail, instead of listing any (up to 20)
 .SS dbranch fixup
 \fBdbranch fixup\fR [\fB\-\-dry\-run\fR] [\fB\-\-explain\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-remote\fR] [\fB\-C\fR|\fB\-\-repo\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIBRANCH\fR]
 .PP

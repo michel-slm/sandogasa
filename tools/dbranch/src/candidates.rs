@@ -15,6 +15,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::bts::printable;
+use crate::details::{self, Details};
 use crate::nmu::ago;
 use crate::ui::Ui;
 
@@ -49,6 +50,10 @@ pub struct FindOptions {
     pub ftbfs: bool,
     /// Only bugs in source packages with a binary package installed.
     pub installed: bool,
+    /// Look these bugs up in detail instead of listing any.
+    pub bugs: Vec<u32>,
+    /// Look the listed bugs up in detail, up to [`MAX_DETAILS`].
+    pub details: bool,
     pub json: bool,
 }
 
@@ -113,6 +118,9 @@ pub struct Found {
     /// How many bugs were left out as each kind; one can count as
     /// several. The kinds the request leaves out have no count.
     pub left_out: BTreeMap<Kind, usize>,
+    /// The bugs in detail, when asked for and looked up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Vec<Details>>,
 }
 
 /// `curl ... <UDD bug search>` — the open release-critical bugs that
@@ -170,37 +178,66 @@ pub fn candidates(
     Ok(found)
 }
 
+/// A candidate's entry in the list, at `now`.
+fn list_entry(bug: &Candidate, now: i64) -> String {
+    let prefix = format!("{}: ", bug.source);
+    let title = bug.title.strip_prefix(&prefix).unwrap_or(&bug.title);
+    let mut facts = vec![
+        bug.severity.clone(),
+        format!("last activity {}", ago(now - bug.last_activity)),
+    ];
+    let mut package = package_facts(bug);
+    // What says how much the package matters goes on a line of its own.
+    let key = package.iter().position(|f| f.starts_with("key package"));
+    let mut second: Vec<String> = Vec::new();
+    if let Some(day) = &bug.removal {
+        second.push(format!("leaves testing on {day}"));
+    }
+    second.extend(key.map(|i| package.remove(i)));
+    if !bug.tags.is_empty() {
+        second.push(format!("tags: {}", bug.tags.join(" ")));
+    }
+    facts.extend(package);
+    let mut out = format!(
+        "#{} {}: {title}\n    {}\n",
+        bug.number,
+        bug.source,
+        facts.join(", ")
+    );
+    if !second.is_empty() {
+        out.push_str(&format!("    {}\n", second.join("; ")));
+    }
+    out
+}
+
+/// What only UDD's list says of a bug's package.
+fn package_facts(bug: &Candidate) -> Vec<String> {
+    let mut facts = Vec::new();
+    if let Some(day) = &bug.last_upload {
+        facts.push(format!("last upload {day}"));
+    }
+    if let Some(popcon) = bug.popcon {
+        facts.push(format!("popcon {popcon}"));
+    }
+    if let Some(why) = &bug.key_package {
+        facts.push(format!("key package ({why})"));
+    }
+    facts
+}
+
 /// Print the candidates at `now` (seconds since the epoch).
 pub fn render(found: &Found, include: &[Kind], now: i64) -> String {
+    let detailed = found.details.as_deref().unwrap_or_default();
     let mut out = String::new();
-    for bug in &found.bugs {
-        let prefix = format!("{}: ", bug.source);
-        let title = bug.title.strip_prefix(&prefix).unwrap_or(&bug.title);
-        out.push_str(&format!("#{} {}: {title}\n", bug.number, bug.source));
-        let mut facts = vec![
-            bug.severity.clone(),
-            format!("last activity {}", ago(now - bug.last_activity)),
-        ];
-        if let Some(day) = &bug.last_upload {
-            facts.push(format!("last upload {day}"));
+    for (i, bug) in found.bugs.iter().enumerate() {
+        // Those in detail are long enough to need a line between them.
+        if i > 0 && !detailed.is_empty() {
+            out.push('\n');
         }
-        if let Some(popcon) = bug.popcon {
-            facts.push(format!("popcon {popcon}"));
-        }
-        out.push_str(&format!("    {}\n", facts.join(", ")));
-        let mut package = Vec::new();
-        if let Some(day) = &bug.removal {
-            package.push(format!("leaves testing on {day}"));
-        }
-        if let Some(why) = &bug.key_package {
-            package.push(format!("key package ({why})"));
-        }
-        if !bug.tags.is_empty() {
-            package.push(format!("tags: {}", bug.tags.join(" ")));
-        }
-        if !package.is_empty() {
-            out.push_str(&format!("    {}\n", package.join("; ")));
-        }
+        out.push_str(&match detailed.iter().find(|d| d.number == bug.number) {
+            Some(details) => details::render_bug(details),
+            None => list_entry(bug, now),
+        });
     }
     if !found.bugs.is_empty() {
         out.push('\n');
@@ -229,11 +266,28 @@ pub fn render(found: &Found, include: &[Kind], now: i64) -> String {
             out.push_str(&format!("    {line}\n"));
         }
     }
+    out.push_str(&details::reference());
     out
 }
 
 /// Fetch and print the candidates.
 pub fn run(opts: &FindOptions, ui: &Ui) -> Result<(), Box<dyn std::error::Error>> {
+    if !opts.bugs.is_empty() {
+        let mut numbers = opts.bugs.clone();
+        let mut seen = BTreeSet::new();
+        numbers.retain(|n| seen.insert(*n));
+        if numbers.len() > MAX_DETAILS {
+            return Err(format!("name at most {MAX_DETAILS} bugs at a time").into());
+        }
+        let bugs = details::look_up(ui, &numbers)?;
+        return match ui.dry_run {
+            true => Ok(()),
+            false => print(&match opts.json {
+                true => as_json(&serde_json::json!({ "details": bugs }))?,
+                false => details::render(&bugs),
+            }),
+        };
+    }
     let here = Path::new(".");
     let mut tools = vec![
         ("curl", "curl", None),
@@ -241,6 +295,9 @@ pub fn run(opts: &FindOptions, ui: &Ui) -> Result<(), Box<dyn std::error::Error>
     ];
     if opts.installed {
         tools.push(("dpkg-query", "dpkg", None));
+    }
+    if opts.details {
+        tools.push(("bts", "devscripts", None));
     }
     if !ui.dry_run {
         sandogasa_cli::require_tools(&tools)?;
@@ -271,16 +328,67 @@ pub fn run(opts: &FindOptions, ui: &Ui) -> Result<(), Box<dyn std::error::Error>
     }
     let (code, json) = query(ui, &udd_argv(&testing, &opts.include), here)?;
     if ui.dry_run {
+        if opts.details {
+            ui.step("Look up each listed bug, as naming it with --dry-run shows");
+        }
         return Ok(());
     }
     if code != 0 {
         return Err(format!("UDD could not be asked: curl failed (exit {code})").into());
     }
-    let found = candidates(&json, opts, installed.as_ref())?;
-    let text = match opts.json {
-        true => serde_json::to_string_pretty(&found)? + "\n",
-        false => render(&found, &opts.include, chrono::Utc::now().timestamp()),
-    };
+    let mut found = candidates(&json, opts, installed.as_ref())?;
+    if opts.details {
+        found.details = list_details(&found.bugs, ui);
+    }
+    let now = chrono::Utc::now().timestamp();
+    print(&match opts.json {
+        true => as_json(&found)?,
+        false => render(&found, &opts.include, now),
+    })
+}
+
+/// The listed bugs in detail; `None`, with a warning, when there are too
+/// many or none could be looked up, which leaves the list.
+fn list_details(bugs: &[Candidate], ui: &Ui) -> Option<Vec<Details>> {
+    if bugs.is_empty() {
+        return Some(Vec::new());
+    }
+    if bugs.len() > MAX_DETAILS {
+        eprintln!(
+            "warning: {} bugs are too many to look up in detail (at most {MAX_DETAILS}); \
+             narrow the list, or name the bugs",
+            bugs.len()
+        );
+        return None;
+    }
+    let numbers: Vec<u32> = bugs.iter().map(|b| b.number).collect();
+    match details::look_up(ui, &numbers) {
+        Ok(mut found) => {
+            for detail in &mut found {
+                let listed = bugs.iter().find(|b| b.number == detail.number);
+                detail.listed = listed.map(|b| package_facts(b).join(", "));
+                if let Some(day) = listed.and_then(|b| b.removal.as_ref()) {
+                    detail.add_removal(day);
+                }
+            }
+            Some(found)
+        }
+        Err(e) => {
+            eprintln!("warning: {e}");
+            None
+        }
+    }
+}
+
+/// How many bugs `--details` looks up at most, as each takes several
+/// requests to shared services.
+pub const MAX_DETAILS: usize = 20;
+
+fn as_json(value: &impl Serialize) -> serde_json::Result<String> {
+    Ok(serde_json::to_string_pretty(value)? + "\n")
+}
+
+fn print(text: &str) -> Result<(), Box<dyn std::error::Error>> {
     match std::io::stdout().write_all(text.as_bytes()) {
         // The list is long: `| head` closing it early is no failure.
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
@@ -491,6 +599,8 @@ Left out (--include <KIND> lists them; a bug can be of several kinds):
     non-main: not counted
     patch: 1
     security: 1
+Before an NMU, read Developer's Reference 5.13.1, When and how to do an NMU \
+(https://www.debian.org/doc/manuals/developers-reference/pkgs.html#nmu-guidelines).
 "
         );
         let none = render(&Found::default(), &[Kind::New, Kind::NonMain], 0);

@@ -12,6 +12,12 @@
 
 use crate::bts::{Bug, Person, people};
 
+/// Where the recommendations come from, with its address.
+pub fn reference() -> String {
+    let source = crate::cite::DEVREF_NMU.source;
+    format!("{} ({})", source.text(), source.url().unwrap_or_default())
+}
+
 /// How long an upload waits in the DELAYED queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delay {
@@ -594,7 +600,7 @@ fn signer(entry: &[&str]) -> Option<(Person, Option<i64>)> {
 
 /// The people in the source stanza's `Maintainer` and `Uploaders`
 /// fields, `Uploaders` continuation lines included.
-fn maintainers(control: &str) -> Vec<Person> {
+pub(crate) fn maintainers(control: &str) -> Vec<Person> {
     let mut out = Vec::new();
     let mut in_field = false;
     for line in control.lines() {
@@ -763,6 +769,9 @@ Maintainer: Not The Source <other@example.org>
                     })
                     .collect(),
             ),
+            title: String::new(),
+            sources: Vec::new(),
+            affects: 0,
         }
     }
 

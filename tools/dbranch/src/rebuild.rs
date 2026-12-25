@@ -18,6 +18,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::git;
+use crate::lookup::{self, status_line};
 use crate::plan::{self, GitLabProject, changelog_commit_message};
 use crate::ui::{StageFailure, Ui};
 use crate::upstream::{self, UpstreamGit};
@@ -3611,13 +3612,14 @@ fn suggested_delay(ui: &Ui, repo: &Path, nmu: &crate::nmu::Nmu) -> Option<crate:
         return None;
     };
     println!(
-        "The Developer's Reference (\"When and how to do an NMU\") recommends a delay of {}:",
+        "The Developer's Reference recommends a delay of {}:",
         days_of(suggestion.days)
     );
     println!("  {}", suggestion.reason);
     for line in &suggestion.evidence {
         println!("  {line}");
     }
+    println!("  see: {}", crate::nmu::reference());
     if suggestion.days == 0 {
         println!(
             "  Check the bugs and the packaging repository for a fix in progress: dbranch \
@@ -3633,62 +3635,15 @@ fn suggested_delay(ui: &Ui, repo: &Path, nmu: &crate::nmu::Nmu) -> Option<crate:
     Some(suggestion)
 }
 
-/// The bugs an NMU closes, with their logs, by read-only queries: `None`
-/// when `bts` can't be run. A bug the tracker didn't report is left out,
-/// and one whose log could not be read has no messages.
+/// The bugs an NMU closes, with their logs, as [`lookup::bugs`].
 fn read_bugs(ui: &Ui, repo: &Path, closes: &[u32]) -> Option<Vec<crate::bts::Bug>> {
     status_line(ui, "Looking up the bugs the NMU closes ...");
-    let status = bug_query(ui, repo, 30, crate::bts::status_argv(closes))?;
-    let mut bugs = crate::bts::parse_status(&status);
-    // A dry run has no answer to name the merged bugs from.
-    let numbers = match ui.dry_run {
-        true => closes.to_vec(),
-        false => crate::bts::logs_needed(&bugs),
-    };
-    if !numbers.is_empty() {
-        let logs = bug_query(ui, repo, 60, crate::bts::logs_argv(&numbers)).unwrap_or_default();
-        crate::bts::add_logs(&mut bugs, &numbers, &logs);
-    }
-    Some(bugs)
+    lookup::bugs(ui, repo, closes)
 }
 
 /// A number of days, in words.
 fn days_of(days: u8) -> String {
     format!("{days} day{}", if days == 1 { "" } else { "s" })
-}
-
-/// Run one read-only query about bugs, shown first when narrating, and
-/// return its output: what there is of it when it fails, with a
-/// warning, and nothing when it runs out of time, partway through.
-/// `None` when it can't be run. It gets `seconds` in all, so a
-/// slow tracker doesn't hold up an upload that can do without it.
-fn bug_query(ui: &Ui, repo: &Path, seconds: u32, query: Vec<String>) -> Option<String> {
-    let tool = query[0].clone();
-    let mut argv = vec!["timeout".to_string(), seconds.to_string()];
-    argv.extend(query);
-    ui.show_command(&argv);
-    if ui.dry_run {
-        return Some(String::new());
-    }
-    ui.pause_if_explain();
-    match ui.run_query(&argv, repo) {
-        Ok((0, out, _)) => Some(out),
-        Ok((code, out, _)) => {
-            // timeout's own exit statuses: out of time, and no such
-            // command.
-            let why = match code {
-                124 => format!("gave no answer in {seconds} seconds"),
-                127 => "was not found".to_string(),
-                _ => format!("failed (exit {code})"),
-            };
-            eprintln!("warning: {tool} {why}");
-            Some(if code == 124 { String::new() } else { out })
-        }
-        Err(e) => {
-            eprintln!("warning: {tool} could not be run ({e})");
-            None
-        }
-    }
 }
 
 /// After an NMU's upload, the bookkeeping that follows from it: send
@@ -4063,14 +4018,6 @@ fn print_dcut_commands(changes: &str) {
         "({} is only needed where dput's default host is another one, as on Ubuntu)",
         crate::nmu::DELAYED_HOST
     );
-}
-
-/// Say what a slow query is doing, in a run that doesn't narrate its
-/// steps (the narration already does).
-fn status_line(ui: &Ui, line: &str) {
-    if !ui.explain && !ui.dry_run {
-        eprintln!("{line}");
-    }
 }
 
 /// Offer the mail for one bug: open it in the mail client with
