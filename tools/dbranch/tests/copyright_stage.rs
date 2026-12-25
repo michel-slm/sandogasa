@@ -168,3 +168,96 @@ fn without_lrc_or_a_copyright_file_the_stage_only_notes_it() {
     let err = copyright_stage(&repo_with_file.path().join("fnlfmt"), bin.path());
     assert!(err.contains("install licenserecon for lrc"), "{err}");
 }
+
+/// A `dfsg-author-check` that finds one holder missing. Its shell
+/// builtins are all the stub `PATH` has.
+const AUTHOR_CHECK: &str = "[ \"$1\" = -json ] || exit 2\n\
+     echo '{\"declared\": [\"Phil Hagelberg\"], \"possible\": [], \"missing\": \
+     [{\"holder\": \"Calvin Rose\", \"files\": [\"fennel:1\"]}]}'\nexit 1";
+
+#[test]
+fn missing_holders_are_listed_even_when_the_licenses_disagree() {
+    let repo = repo(Some(COPYRIGHT), false);
+    let bin = stubs(&[
+        ("dfsg-author-check", AUTHOR_CHECK),
+        ("lrc", "echo 'x.c: GPL-2+ != Expat'; exit 3"),
+    ]);
+    let err = copyright_stage(&repo.path().join("fnlfmt"), bin.path());
+    assert!(err.contains("names 1 copyright holder that"), "{err}");
+    assert!(err.contains("\n    - Calvin Rose: fennel:1\n"), "{err}");
+    assert!(
+        err.find("x.c: GPL-2+") < err.find("Calvin Rose"),
+        "below lrc's table: {err}"
+    );
+    assert!(err.contains("see: dfsg-author-check(1)"), "{err}");
+    assert!(!err.contains("debian/patches was applied"), "{err}");
+    assert!(err.contains("disagrees with the source"), "{err}");
+}
+
+#[test]
+fn decopys_holders_are_left_out_when_dfsg_author_check_has_looked() {
+    let decopy = "while [ \"$1\" != -o ]; do shift; done\n\
+                  printf 'Files: *\\nCopyright: 2019-2026, Released\\n' > \"$2\"";
+    let run = |author_check: &str| {
+        let repo = repo(Some(COPYRIGHT), false);
+        let bin = stubs(&[
+            ("dfsg-author-check", author_check),
+            ("lrc", "exit 0"),
+            ("decopy", decopy),
+        ]);
+        copyright_stage(&repo.path().join("fnlfmt"), bin.path())
+    };
+    let err = run(AUTHOR_CHECK);
+    assert!(err.contains("Calvin Rose: fennel:1"), "{err}");
+    assert!(err.contains("claims 2024 at the latest"), "{err}");
+    assert!(!err.contains("Released"), "{err}");
+
+    // One that could not check leaves the holders to decopy, and so
+    // does a file it reads no holder from.
+    let err = run("echo '{\"missing\": [{\"holder\": \"X\"}]}'; exit 1");
+    assert!(err.contains("none could be compared"), "{err}");
+    assert!(err.contains("names Released"), "{err}");
+    let err = run("echo 'dfsg-author-check: broken' >&2; exit 2");
+    assert!(
+        err.contains("could not check the holders: dfsg-author-check: broken"),
+        "{err}"
+    );
+    assert!(err.contains("names Released"), "{err}");
+}
+
+#[test]
+fn a_failed_scan_for_the_years_says_the_years_were_not_compared() {
+    let repo = repo(Some(COPYRIGHT), false);
+    let bin = stubs(&[
+        ("dfsg-author-check", "echo '{}'"),
+        ("lrc", "exit 0"),
+        ("decopy", "exit 1"),
+    ]);
+    let err = copyright_stage(&repo.path().join("fnlfmt"), bin.path());
+    assert!(err.contains("copyright years not compared"), "{err}");
+}
+
+#[test]
+fn holders_read_with_the_patches_applied_say_how_to_do_that_by_hand() {
+    let repo = repo(Some(COPYRIGHT), true);
+    let p = &repo.path().join("fnlfmt");
+    std::fs::write(p.join("debian/patches/series"), "fix.patch\n").unwrap();
+    let bin = stubs(&[
+        ("dfsg-author-check", AUTHOR_CHECK),
+        ("dpkg-source", "exit 0"),
+        ("lrc", "exit 0"),
+    ]);
+    let err = copyright_stage(p, bin.path());
+    assert!(
+        err.contains("run `dpkg-source --before-build .` first"),
+        "{err}"
+    );
+}
+
+#[test]
+fn without_dfsg_author_check_a_license_mismatch_says_holders_were_not_read() {
+    let repo = repo(Some(COPYRIGHT), false);
+    let bin = stubs(&[("lrc", "echo 'x.c: GPL-2+ != Expat'; exit 3")]);
+    let err = copyright_stage(&repo.path().join("fnlfmt"), bin.path());
+    assert!(err.contains("dfsg-author-check is not installed"), "{err}");
+}

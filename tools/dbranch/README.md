@@ -248,7 +248,10 @@ compares the changelog's version against the version the source states
 for itself, refuses a `gbp` snapshot version being released to a real
 suite, looks for the branches `debian/gbp.conf` names, tries each
 patch, flags one that was copied off the patch-queue branch rather
-than exported, notes whether anything runs the installed programs,
+than exported, names the copyright holders in the source that
+`debian/copyright` does not (with `dfsg-author-check`, without applying
+`debian/patches`; when it isn't installed, a note says so), notes whether anything runs the installed
+programs,
 and reports comments left behind by an older release. A `Testsuite:` field does not settle that last one: the
 generated suites exercise a package's library and never `/usr/bin`,
 so the finding names the suite rather than claiming there is no
@@ -716,9 +719,15 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   downstream would otherwise go on being reported as broken until
   upstream released it.
 
-  Three checks, each seeing what the one before it cannot. `cme check
-  dpkg-copyright` validates the file against the DEP-5 model —
-  it reports only through its output and exits 0 either way, so
+  Four checks, each seeing what the others cannot. `dfsg-author-check`
+  lists the copyright holders in the source that `debian/copyright`
+  doesn't name, each with the file and line, and notes the ones that
+  may be there under another spelling. `dfsg-author-check -dep5` prints
+  paragraphs to add for them; check the license in those, which is
+  copied from the entry that covers the file now.
+
+  `cme check dpkg-copyright` validates the file against the DEP-5
+  model — it reports only through its output and exits 0 either way, so
   anything it prints is the finding. A stanza with two `Copyright:`
   fields passes every other check here and loses a holder to a
   stricter parser.
@@ -750,7 +759,8 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
 
   `lrc` compares licenses, not copyright holders, so a vendored file
   under the same license as everything else gives it nothing to
-  report. When it passes, `decopy` scans the source and names any
+  report. When it passes, `decopy` scans the source for those years
+  and, where `dfsg-author-check` isn't installed, names any
   holder that `debian/copyright` never mentions, writing the scan
   beside the build artifacts for you to compare. Nothing is applied
   from it: decopy's grouping is its own guess, and its holder list
@@ -765,6 +775,7 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   the cme and libconfig-model-dpkg-perl packages) and `licensecheck`,
   which `lrc` runs, are in the Developer's Reference's tools appendix,
   and its checklist for sponsoring a new package asks for both checks.
+  `dfsg-author-check`, from the DFSG team, has a man page.
   `lrc` (licenserecon) and `decopy` (decopy) are listed only on the
   Debian wiki, at https://wiki.debian.org/CopyrightReviewTools.
 

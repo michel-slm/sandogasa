@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### dbranch lists copyright holders missing from debian/copyright
+
+`dbranch check` didn't look at copyright holders, and `dbranch update`
+did so with a scan by `decopy` that also names false ones, such as
+"Released" for fnlfmt, and only when `lrc` found no license mismatch.
+
+Both now run `dfsg-author-check` when it is installed. They list each
+holder `debian/copyright` doesn't name, with file and line, and note
+near matches. For libkdumpfile 0.5.6-1 that is two authors of
+`m4/ax_prog_doxygen.m4`. Without it, both say so, and `update` still
+reads the holders with `decopy` when `lrc` finds no mismatch. In
+`check --json`, such a finding lists the holders in a new `items` field
+(Resolves #409).
+
 ### dbranch fixup adds the pristine-tar entry the archive's orig needs
 
 fnlfmt 0.4.0-1's `pristine-tar` branch had an entry for

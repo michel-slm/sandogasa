@@ -1762,7 +1762,8 @@ prefer passing it to the command over setting it on the process.
 
 ## A stage that drives other tools is tested through the binary
 
-The copyright stage runs `cme`, `lrc` and `decopy`, the bulk `rebuild`
+The copyright stage runs `cme`, `lrc`, `decopy` and
+`dfsg-author-check`, the bulk `rebuild`
 reads `ubuntu-distro-info`, and `debusine-repo` asks `curl` and the
 `debusine` client. None of them is in a packaging build, and a unit
 test cannot swap them out without changing `PATH` for every test in

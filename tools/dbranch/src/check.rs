@@ -80,6 +80,10 @@ pub struct Finding {
     pub check: String,
     pub severity: Severity,
     pub message: String,
+    /// What the message is about, when that is a list: printed one
+    /// per line under it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<String>,
     /// A real command that shows the same thing, where one exists.
     /// dbranch is a learning tool: a finding a person cannot verify
     /// for themselves is a finding they have to take on trust.
@@ -98,13 +102,19 @@ impl Finding {
             check: check.to_string(),
             severity,
             message,
+            items: Vec::new(),
             command: None,
             sources: crate::cite::for_check(check),
         }
     }
 
-    fn with_command(mut self, command: String) -> Self {
+    pub(crate) fn with_command(mut self, command: String) -> Self {
         self.command = Some(command);
+        self
+    }
+
+    pub(crate) fn with_items(mut self, items: Vec<String>) -> Self {
+        self.items = items;
         self
     }
 }
@@ -1320,6 +1330,31 @@ pub fn run(opts: &CheckOptions, ui: &crate::ui::Ui) -> Result<Vec<Finding>, Stri
         }
     }
 
+    ui.step("Compare the source's copyright holders with debian/copyright");
+    if sandogasa_cli::tool_exists("dfsg-author-check") {
+        match run_harmless(ui, &crate::plan::author_check_argv(), &opts.repo)
+            .map_err(|e| e.to_string())
+            .and_then(|(code, out)| crate::copyright::author_findings(code, &out))
+        {
+            Ok(found) => {
+                // Nothing here writes, so the patches stay as they are.
+                if has_patches(&debian) && !quilt_records_applied(&opts.repo) {
+                    eprintln!(
+                        "note: copyright holders were read without debian/patches \
+                         applied; `dbranch update --stage copyright` applies them"
+                    );
+                }
+                findings.extend(found);
+            }
+            Err(why) => eprintln!("note: copyright holders not checked: {why}"),
+        }
+    } else {
+        eprintln!(
+            "note: copyright holders not checked — install dfsg-author-check, \
+             which lists the ones debian/copyright does not name"
+        );
+    }
+
     ui.step("Look for upstream changes that belong in a patch");
     if debian.join("source/format").is_file()
         && std::fs::read_to_string(debian.join("source/format"))
@@ -1553,6 +1588,16 @@ fn override_files(debian: &std::path::Path) -> Vec<(String, String)> {
 fn quilt_records_applied(repo: &std::path::Path) -> bool {
     std::fs::read_to_string(repo.join(".pc/applied-patches"))
         .is_ok_and(|text| text.lines().any(|l| !l.trim().is_empty()))
+}
+
+/// Whether `debian/patches/series` lists a patch.
+pub(crate) fn has_patches(debian: &std::path::Path) -> bool {
+    std::fs::read_to_string(debian.join("patches/series")).is_ok_and(|series| {
+        series
+            .lines()
+            .map(str::trim)
+            .any(|l| !l.is_empty() && !l.starts_with('#'))
+    })
 }
 
 /// Whether quilt's `.pc` is kept out of git, or is not there to
@@ -2101,6 +2146,9 @@ pub fn render_styled(findings: &[Finding], color: bool) -> String {
         }
         for line in lines {
             out.push_str(&format!("  {line}\n"));
+        }
+        for item in &finding.items {
+            out.push_str(&format!("    - {item}\n"));
         }
         if let Some(command) = &finding.command {
             let wrapped = wrap_command(command, 4, 78);

@@ -22,12 +22,17 @@
 //!   neither Policy nor the Developer's Reference, and ship no man
 //!   page. The Debian wiki's CopyrightReviewTools page lists them, with
 //!   `cme` and `licensecheck`.
+//! - `dfsg-author-check` (package of the same name, from the DFSG team)
+//!   has a man page. It lists the copyright holders in the source that
+//!   `debian/copyright` does not name, which `lrc` does not look at.
+//!   `decopy` does that where it is not installed.
 //! - The file itself: Debian Policy, "Copyright information" and
 //!   "Machine-readable copyright information", and DEP-5.
 //!
 //! The stage's warnings are [`Finding`]s, so each names these sources
 //! through [`crate::cite`] the way `dbranch check`'s findings do.
 
+use crate::bts::printable;
 use crate::check::{Finding, Severity};
 
 /// Placeholders the generators leave for a human, as the exact strings
@@ -197,6 +202,124 @@ pub fn unattributed(existing: &str, generated: &str) -> Vec<String> {
         .collect()
 }
 
+/// What `dfsg-author-check -json` prints, as far as it is used here.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct AuthorReport {
+    /// The holders `debian/copyright` names.
+    declared: Vec<String>,
+    /// Holders in the source that match none of them.
+    missing: Vec<AuthorHolder>,
+    /// Holders in the source that only resemble one of them.
+    possible: Vec<AuthorHolder>,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct AuthorHolder {
+    holder: String,
+    /// Where the holder was found, as `path:line`.
+    files: Vec<String>,
+    might_be: Vec<String>,
+}
+
+impl AuthorHolder {
+    /// The holder and the first places naming it. All of it comes
+    /// from upstream's files, and `-json` carries it as it is there,
+    /// so whatever would drive the terminal is left out.
+    fn line(&self) -> String {
+        const SHOWN: usize = 3;
+        let mut line = format!("{}: ", self.holder);
+        line.push_str(&self.files[..self.files.len().min(SHOWN)].join(", "));
+        if self.files.len() > SHOWN {
+            line.push_str(&format!(" and {} more", self.files.len() - SHOWN));
+        }
+        if !self.might_be.is_empty() {
+            line.push_str(&format!(" (might be {})", self.might_be.join(" or ")));
+        }
+        printable(&line)
+    }
+}
+
+/// The findings in what `dfsg-author-check -json` printed, or why
+/// there are none to read. It exits 1 when a holder is missing and 2
+/// when it could not check, with the reason as its only output.
+pub fn author_findings(code: i32, output: &str) -> Result<Vec<Finding>, String> {
+    if !matches!(code, 0 | 1) {
+        return Err(printable(output.trim()));
+    }
+    let report: AuthorReport = serde_json::from_str(output)
+        .map_err(|e| format!("could not read dfsg-author-check's report: {e}"))?;
+    for warning in &report.warnings {
+        eprintln!("note: dfsg-author-check: {}", printable(warning));
+    }
+    let lines = |holders: &[AuthorHolder]| holders.iter().map(AuthorHolder::line).collect();
+    let mut findings = Vec::new();
+    // Nothing to compare with, so every holder would be reported.
+    if report.declared.is_empty() && !report.missing.is_empty() {
+        findings.push(Finding::new(
+            "copyright-holders-undeclared",
+            Severity::Warning,
+            format!(
+                "debian/copyright has no Copyright field naming a holder, so it \
+                 may not be in the machine-readable format. The source names \
+                 {}, and none could be compared with it.",
+                count(report.missing.len())
+            ),
+        ));
+        return Ok(findings);
+    }
+    if !report.missing.is_empty() {
+        findings.push(
+            Finding::new(
+                "copyright-holder-unattributed",
+                Severity::Warning,
+                format!(
+                    "the source names {} that debian/copyright does not. The \
+                     command below prints paragraphs to add; check the license \
+                     in them, which is copied from the entry covering the file \
+                     now.",
+                    count(report.missing.len())
+                ),
+            )
+            .with_items(lines(&report.missing))
+            .with_command("dfsg-author-check -dep5".to_string()),
+        );
+    }
+    if !report.possible.is_empty() {
+        findings.push(
+            Finding::new(
+                "copyright-holder-near-match",
+                Severity::Note,
+                format!(
+                    "the source names {} that debian/copyright may have under \
+                     another spelling",
+                    count(report.possible.len())
+                ),
+            )
+            .with_items(lines(&report.possible))
+            .with_command("dfsg-author-check".to_string()),
+        );
+    }
+    Ok(findings)
+}
+
+/// Whether `findings` say that `debian/copyright` names no holder, so
+/// that none could be compared.
+pub fn none_compared(findings: &[Finding]) -> bool {
+    findings
+        .iter()
+        .any(|f| f.check == "copyright-holders-undeclared")
+}
+
+fn count(holders: usize) -> String {
+    match holders {
+        1 => "1 copyright holder".to_string(),
+        n => format!("{n} copyright holders"),
+    }
+}
+
 /// What `cme check dpkg-copyright` printed, as a finding: it exits 0
 /// for a file it rejects as well as one it accepts, so whatever it
 /// says is the finding, and silence is the only pass.
@@ -268,6 +391,95 @@ pub fn unattributed_finding(existing: &str, generated: &str, scan: &str) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trimmed from 0.1.9's report on libkdumpfile 0.5.6-1, with a
+    /// near match added from a small tree of its own.
+    const AUTHORS: &str = r#"{
+      "copyright_files": ["debian/copyright"],
+      "declared": ["Free Software Foundation, Inc"],
+      "files_scanned": 553,
+      "files_cut": 0,
+      "missing": [
+        {"holder": "Olaf Mandel <olaf@mandel.name>",
+         "files": ["m4/ax_prog_doxygen.m4:93"]},
+        {"holder": "Oren Ben-Kiki <oren@ben-kiki.org>",
+         "files": ["a.m4:1", "b.m4:2", "c.m4:3", "d.m4:4", "e.m4:5"]}
+      ],
+      "possible": [
+        {"holder": "Free Software Foundation Europe", "files": ["src/x.mk:1"],
+         "might_be": ["Free Software Foundation, Inc"]}
+      ],
+      "known": [],
+      "ignored": [],
+      "stanzas": []
+    }"#;
+
+    #[test]
+    fn each_missing_holder_is_a_line_with_where_it_was_found() {
+        let found = author_findings(1, AUTHORS).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].severity, Severity::Warning);
+        assert_eq!(
+            found[0].items,
+            [
+                "Olaf Mandel <olaf@mandel.name>: m4/ax_prog_doxygen.m4:93",
+                "Oren Ben-Kiki <oren@ben-kiki.org>: a.m4:1, b.m4:2, c.m4:3 and 2 more",
+            ]
+        );
+        assert_eq!(found[1].severity, Severity::Note);
+        assert_eq!(
+            found[1].items,
+            [
+                "Free Software Foundation Europe: src/x.mk:1 (might be Free Software Foundation, Inc)"
+            ]
+        );
+        let text = crate::check::render(&found);
+        assert!(
+            text.contains("\n    - Olaf Mandel <olaf@mandel.name>: m4/"),
+            "{text}"
+        );
+        assert!(text.contains("\n    dfsg-author-check -dep5\n"), "{text}");
+    }
+
+    /// Without a machine-readable debian/copyright every holder is
+    /// "missing", which says nothing about any of them.
+    #[test]
+    fn a_file_naming_no_holder_is_one_finding_not_one_per_holder() {
+        let report = AUTHORS.replace(
+            "\"declared\": [\"Free Software Foundation, Inc\"]",
+            "\"declared\": []",
+        );
+        let found = author_findings(1, &report).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(none_compared(&found));
+        assert!(found[0].message.contains("2 copyright holders"));
+    }
+
+    /// The report is read from upstream's files, which anyone can
+    /// have written.
+    #[test]
+    fn a_name_cannot_drive_the_terminal() {
+        let report = r#"{"declared": ["A"], "missing": [
+            {"holder": "Evil \u001b[2J\u001b]0;pwn\u0007 \u202eName", "files": ["a.c:1"]}]}"#;
+        let found = author_findings(1, report).unwrap();
+        let line = &found[0].items[0];
+        assert!(
+            !line.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{line:?}"
+        );
+        assert!(line.contains("Evil") && line.contains("Name: a.c:1"));
+    }
+
+    #[test]
+    fn a_check_that_could_not_run_says_why() {
+        assert!(author_findings(0, "{}").unwrap().is_empty());
+        assert_eq!(
+            author_findings(2, "dfsg-author-check: no debian/copyright found in .\n").unwrap_err(),
+            "dfsg-author-check: no debian/copyright found in ."
+        );
+        let err = author_findings(0, "nonsense").unwrap_err();
+        assert!(err.contains("could not read"), "{err}");
+    }
 
     /// The two the generators actually write, measured: cme leaves
     /// `Copyright: no-info-found` for a file it could not attribute,

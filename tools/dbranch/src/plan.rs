@@ -741,6 +741,12 @@ pub fn shell_argv(line: &str) -> Vec<String> {
     argv(&["sh", "-c", line])
 }
 
+/// `dfsg-author-check -json` — list the copyright holders the source
+/// names, sorted by whether `debian/copyright` names them too.
+pub fn author_check_argv() -> Vec<String> {
+    argv(&["dfsg-author-check", "-json"])
+}
+
 /// `decopy > debian/copyright` — write a DEP-5 copyright from a scan
 /// of the source.
 ///

@@ -2216,6 +2216,7 @@ fn copyright_checks(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Erro
             "note: debian/copyright not checked — install licenserecon for lrc, \
              which compares it against what licensecheck finds in the source"
         );
+        check_authors(ui, repo);
         return Ok(());
     }
     // Syntax before semantics: a file the model rejects makes the
@@ -2234,10 +2235,14 @@ fn copyright_checks(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Erro
         {
             report(finding);
         }
-        return compare_holders(ui, repo, &file);
+        let holders_checked = check_authors(ui, repo);
+        return compare_holders(ui, repo, &file, holders_checked);
     }
     eprint!("{out}");
     note_upstream_fix_route(repo);
+    // After lrc's table, which can be long, and before the offer to
+    // rewrite the file.
+    check_authors(ui, repo);
     let cme = plan::cme_update_copyright_argv().join(" ");
     let decopy = plan::decopy_shell_line();
     if ui.dry_run || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -2317,8 +2322,55 @@ fn check_copyright_syntax(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-/// Say which copyright holders a scan of the source finds that
-/// `debian/copyright` never mentions.
+/// List the copyright holders in the source that `debian/copyright`
+/// does not name, with `dfsg-author-check`. Returns whether it could,
+/// so that [`compare_holders`] looks for them when it could not, which
+/// includes a file with no `Copyright` field to compare with.
+fn check_authors(ui: &Ui, repo: &Path) -> bool {
+    if !ui.dry_run && !sandogasa_cli::tool_exists("dfsg-author-check") {
+        eprintln!(
+            "note: dfsg-author-check is not installed; it lists the copyright \
+             holders debian/copyright does not name"
+        );
+        return false;
+    }
+    ui.step("Compare the source's copyright holders with debian/copyright");
+    let ran = ui.run_capture(&plan::author_check_argv(), repo);
+    if ui.dry_run {
+        return true;
+    }
+    match ran
+        .map_err(|e| e.to_string())
+        .and_then(|(code, out)| crate::copyright::author_findings(code, &out))
+    {
+        Ok(findings) => {
+            let compared = !crate::copyright::none_compared(&findings);
+            let patched = !findings.is_empty() && crate::check::has_patches(&repo.join("debian"));
+            for finding in findings {
+                eprintln!();
+                report(finding);
+            }
+            if patched {
+                eprintln!(
+                    "note: debian/patches was applied for this check. To see the \
+                     same by hand, run `{}` first and `{}` afterwards.",
+                    plan::dpkg_source_build_argv(true).join(" "),
+                    plan::dpkg_source_build_argv(false).join(" ")
+                );
+            }
+            compared
+        }
+        Err(why) => {
+            eprintln!("note: dfsg-author-check could not check the holders: {why}");
+            false
+        }
+    }
+}
+
+/// Say when the source mentions a later year than `debian/copyright`,
+/// and, unless `holders_checked` says [`check_authors`] already has,
+/// which copyright holders a scan of it finds that the file never
+/// mentions.
 ///
 /// This is the hole `lrc` leaves. It compares licenses, and a vendored
 /// file under the same license as everything else gives it nothing to
@@ -2332,16 +2384,28 @@ fn check_copyright_syntax(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error
 /// list carries junk -- on fnlfmt it offered "Released", having
 /// mangled a file header. So the answer is two files and a person,
 /// not an edit.
-fn compare_holders(ui: &Ui, repo: &Path, file: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn compare_holders(
+    ui: &Ui,
+    repo: &Path,
+    file: &Path,
+    holders_checked: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if ui.dry_run || !sandogasa_cli::tool_exists("decopy") {
         return Ok(());
     }
     let (package, _) = top_package_version(repo)?;
     let rel = format!("../{package}.copyright.decopy");
-    ui.step("Scan the source for copyright holders (decopy)");
+    ui.step(match holders_checked {
+        true => "Scan the source for its latest copyright years (decopy)",
+        false => "Scan the source for copyright holders (decopy)",
+    });
     let patched = repo.join("debian/patches/series").is_file();
     if !ui.run(&plan::decopy_scan_argv(&rel, patched), repo)? {
-        eprintln!("note: decopy failed; copyright holders not compared");
+        let what = match holders_checked {
+            true => "years",
+            false => "holders",
+        };
+        eprintln!("note: decopy failed; copyright {what} not compared");
         return Ok(());
     }
     let (existing, scanned) = (
@@ -2352,7 +2416,9 @@ fn compare_holders(ui: &Ui, repo: &Path, file: &Path) -> Result<(), Box<dyn std:
         eprintln!();
         report(finding);
     }
-    if let Some(finding) = crate::copyright::unattributed_finding(&existing, &scanned, &rel) {
+    if !holders_checked
+        && let Some(finding) = crate::copyright::unattributed_finding(&existing, &scanned, &rel)
+    {
         eprintln!();
         report(finding);
         note_upstream_fix_route(repo);

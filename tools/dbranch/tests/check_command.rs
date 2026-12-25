@@ -178,3 +178,57 @@ fn a_clean_tree_with_nothing_to_report_says_so() {
     let (ok, out, err) = check(p, bin.path(), &[]);
     assert!(ok, "{out}{err}");
 }
+
+#[test]
+fn copyright_holders_are_checked_when_dfsg_author_check_is_installed() {
+    let repo = repo();
+    let p = &repo.path().join("damo");
+    let bin = stubs(0);
+    let (ok, _, err) = check(p, bin.path(), &[]);
+    assert!(ok, "{err}");
+    assert!(err.contains("install dfsg-author-check"), "{err}");
+
+    let install = |body: &str| {
+        sandogasa_config::test_support::install_stand_in(
+            &bin.path().join("dfsg-author-check"),
+            &format!("#!/bin/sh\n{body}\n"),
+        );
+    };
+    install(
+        "echo '{\"declared\": [\"A\"], \"missing\": \
+         [{\"holder\": \"B <b@x>\", \"files\": [\"damo.py:1\"]}]}'; exit 1",
+    );
+    let (ok, out, err) = check(p, bin.path(), &["--json"]);
+    assert!(ok, "a missing holder does not fail the run: {out}{err}");
+    assert!(!err.contains("not checked"), "{err}");
+    assert!(err.contains("read without debian/patches applied"), "{err}");
+    let findings: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let found = findings
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == "copyright-holder-unattributed")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(found["items"][0], "B <b@x>: damo.py:1");
+
+    install("echo 'dfsg-author-check: no debian/copyright' >&2; exit 2");
+    let (ok, _, err) = check(p, bin.path(), &[]);
+    assert!(ok, "{err}");
+    assert!(
+        err.contains("not checked: dfsg-author-check: no debian/copyright"),
+        "{err}"
+    );
+
+    // One that cannot be started is a note too, not the end of the
+    // other checks.
+    std::fs::write(bin.path().join("dfsg-author-check"), "").unwrap();
+    std::fs::set_permissions(
+        bin.path().join("dfsg-author-check"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    let (ok, out, err) = check(p, bin.path(), &[]);
+    assert!(ok, "{err}");
+    assert!(err.contains("note: copyright holders not checked"), "{err}");
+    assert!(out.contains("upstream/latest"), "{out}");
+}

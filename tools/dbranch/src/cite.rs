@@ -250,6 +250,12 @@ const WIKI_LICENSERECON: Citation = wiki_tool(
     "https://wiki.debian.org/CopyrightReviewTools#licenserecon",
 );
 
+const DFSG_AUTHOR_CHECK: Citation = cite(Source::Man {
+    page: "dfsg-author-check",
+    section: 1,
+    under: None,
+});
+
 const DEP5: Citation = cite(Source::Dep {
     number: 5,
     title: "Machine-readable debian/copyright file",
@@ -300,8 +306,21 @@ const TABLE: &[(&str, &[Citation])] = &[
         })],
     ),
     (
+        "copyright-holder-near-match",
+        &[POLICY_COPYRIGHT, DFSG_AUTHOR_CHECK],
+    ),
+    (
         "copyright-holder-unattributed",
-        &[POLICY_COPYRIGHT, DEVREF_SPONSOR_NEW, WIKI_DECOPY],
+        &[
+            POLICY_COPYRIGHT,
+            DEVREF_SPONSOR_NEW,
+            DFSG_AUTHOR_CHECK,
+            WIKI_DECOPY,
+        ],
+    ),
+    (
+        "copyright-holders-undeclared",
+        &[POLICY_COPYRIGHT_FORMAT, DEP5, DFSG_AUTHOR_CHECK],
     ),
     (
         "copyright-license-mismatch",
