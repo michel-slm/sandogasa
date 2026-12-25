@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### dbranch check tries patches on top of each other
+
+`dbranch check` reported a patch written against an earlier one's result
+as a blocker, "no longer applies", and exited non-zero. libkdumpfile
+0.5.6-1's second patch was one, though `dpkg-source` applies both.
+
+It now applies `debian/patches/series` in order, in a temporary copy of
+the files the patches change, and still writes nothing to the package's
+tree. Patches that are already in the source are told from broken ones
+the same way, also when they build on each other. For a broken patch
+that builds on others, the command to see it includes those
+(Fixes #410).
+
 ### dbranch lists copyright holders missing from debian/copyright
 
 `dbranch check` didn't look at copyright holders, and `dbranch update`

@@ -246,8 +246,9 @@ finds it.
 By default it reads the source tree alone, which needs no build: it
 compares the changelog's version against the version the source states
 for itself, refuses a `gbp` snapshot version being released to a real
-suite, looks for the branches `debian/gbp.conf` names, tries each
-patch, flags one that was copied off the patch-queue branch rather
+suite, looks for the branches `debian/gbp.conf` names, tries the
+patches in the order `series` lists them (in a temporary copy of the
+files they change), flags one that was copied off the patch-queue branch rather
 than exported, names the copyright holders in the source that
 `debian/copyright` does not (with `dfsg-author-check`, without applying
 `debian/patches`; when it isn't installed, a note says so), notes whether anything runs the installed

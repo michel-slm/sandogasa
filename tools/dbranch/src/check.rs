@@ -309,8 +309,9 @@ pub enum PatchState {
     /// It is already in the source: the tree has patches applied, as
     /// gbp's layout leaves them.
     AlreadyApplied,
-    /// It applies in neither direction, with what patch(1) said.
-    Broken(String),
+    /// It applies in neither direction, with what patch(1) said and
+    /// the earlier patches it was tried on top of.
+    Broken { why: String, after: Vec<String> },
 }
 
 /// Findings for the patches that were tried.
@@ -334,13 +335,26 @@ pub fn patch_findings(
     let mut found: Vec<Finding> = states
         .iter()
         .filter_map(|(patch, state)| match state {
-            PatchState::Broken(why) => Some(
+            PatchState::Broken { why, after } => Some(
                 Finding::new(
                     "patch-does-not-apply",
                     Severity::Blocker,
                     format!("debian/patches/{patch} no longer applies ({why})"),
                 )
-                .with_command(format!("patch -p1 --dry-run -f -i debian/patches/{patch}")),
+                .with_command(match after.is_empty() {
+                    true => format!("patch -p1 --dry-run -f -i debian/patches/{patch}"),
+                    // patch(1) tries each patch on the files as they
+                    // are; git apply adds them up.
+                    false => format!(
+                        "cat {} | git apply --check",
+                        after
+                            .iter()
+                            .chain([patch])
+                            .map(|p| format!("debian/patches/{p}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                }),
             ),
             _ => None,
         })
@@ -1316,7 +1330,7 @@ pub fn run(opts: &CheckOptions, ui: &crate::ui::Ui) -> Result<Vec<Finding>, Stri
     if series_path.is_file() {
         let series = read(&series_path)?;
         findings.extend(patch_findings(
-            &patch_states(&series, ui, &opts.repo),
+            &patch_states(&series, ui, &opts.repo)?,
             quilt_records_applied(&opts.repo),
             on_patch_queue,
         ));
@@ -1689,49 +1703,321 @@ fn patch_files(dir: &std::path::Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// Try each of the series' patches, forwards then backwards.
+/// Try the series' patches in order, each on top of the ones before
+/// it, as `dpkg-source` applies them.
 ///
-/// The reverse attempt is what keeps this honest. A patch already in
-/// the source fails to apply forwards exactly as a stale one does --
-/// `1 out of 1 hunk FAILED` either way -- and reporting that as
-/// broken is crying wolf at every gbp tree, which have their patches
-/// applied and no `.pc` directory to notice it by.
+/// Trying each on the tree as it is instead would report a patch
+/// written against an earlier one's result as broken. So this works in
+/// a temporary copy of the files the patches change, where a patch
+/// that shares a file with another is applied for real, and the
+/// package's own tree stays as it is.
+///
+/// When one does not apply, the series is taken off again, last patch
+/// first, before trying once more. That is what keeps this honest: a
+/// patch already in the source fails to apply forwards exactly as a
+/// stale one does -- `1 out of 1 hunk FAILED` either way -- and
+/// reporting that as broken is crying wolf at every gbp tree, which
+/// have their patches applied and no `.pc` directory to notice it by.
 fn patch_states(
     series: &str,
     ui: &crate::ui::Ui,
     repo: &std::path::Path,
-) -> Vec<(String, PatchState)> {
-    let mut states = Vec::new();
-    for line in series.lines() {
-        let patch = line.trim();
-        if patch.is_empty() || patch.starts_with('#') {
+) -> Result<Vec<(String, PatchState)>, String> {
+    let patches: Vec<SeriesPatch> = series
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|name| SeriesPatch::read(repo, name))
+        .collect();
+    let tree = copy_patched_files(&patches, repo)?;
+    let first = apply_series(&patches, &[], ui, tree.path());
+    if first.iter().all(|state| *state == PatchState::Applies) {
+        return Ok(named(&patches, first));
+    }
+    // A fresh copy: the first try left its patches in the other one.
+    let tree = copy_patched_files(&patches, repo)?;
+    let mut in_tree = vec![false; patches.len()];
+    for (at, patch) in patches.iter().enumerate().rev() {
+        // patch(1) takes a patch with no hunks either way round.
+        if !patch.has_hunks && !patch.renamed_in(tree.path()) {
             continue;
         }
-        let patch = patch.split_whitespace().next().unwrap_or(patch);
-        let try_patch = |reverse: bool| -> Result<(i32, String), std::io::Error> {
-            let mut argv: Vec<String> = ["patch", "-p1", "--dry-run", "-f", "-s"]
+        // One that also applies forwards has to match exactly to
+        // count as being in the source.
+        let how: &[&str] = match first[at] {
+            PatchState::Applies => &["-R", "-F0"],
+            _ => &["-R"],
+        };
+        in_tree[at] = patch.try_on(how, shares_a_file(&patches, at), ui, tree.path()) == Ok(());
+    }
+    let states = apply_series(&patches, &in_tree, ui, tree.path());
+    Ok(named(&patches, states))
+}
+
+/// A patch of the series and the files it changes.
+struct SeriesPatch {
+    name: String,
+    /// Absolute, since patch(1) runs in the temporary copy.
+    path: std::path::PathBuf,
+    files: BTreeSet<std::path::PathBuf>,
+    /// Whether it changes any lines, rather than only names or modes.
+    has_hunks: bool,
+    /// The old and new name of each file it renames.
+    renames: Vec<(String, String)>,
+}
+
+impl SeriesPatch {
+    fn read(repo: &std::path::Path, name: &str) -> Self {
+        let path = repo.join("debian/patches").join(name);
+        let path = std::path::absolute(&path).unwrap_or(path);
+        // Not every patch is UTF-8. One that cannot be read is
+        // patch(1)'s to report.
+        let text = std::fs::read(&path).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        let named = |prefix: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(|line| line.strip_prefix(prefix))
+                .map(unquote)
+                .collect()
+        };
+        Self {
+            name: name.to_string(),
+            files: changed_files(&text),
+            // Context diffs have asterisks, and ed scripts neither.
+            has_hunks: text.lines().any(|line| {
+                ["@@ ", "***************", "GIT binary patch"]
+                    .iter()
+                    .any(|start| line.starts_with(start))
+            }),
+            renames: named("rename from ")
+                .into_iter()
+                .zip(named("rename to "))
+                .collect(),
+            path,
+        }
+    }
+
+    /// Whether `tree` has the files the patch renames under their new
+    /// names only.
+    fn renamed_in(&self, tree: &std::path::Path) -> bool {
+        !self.renames.is_empty()
+            && self
+                .renames
                 .iter()
+                .all(|(from, to)| tree.join(to).exists() && !tree.join(from).exists())
+    }
+
+    /// Whether the patch applies in `tree`, with `how` added to
+    /// patch(1)'s options, or what it said. With `keep`, one that does
+    /// is left applied.
+    fn try_on(
+        &self,
+        how: &[&str],
+        keep: bool,
+        ui: &crate::ui::Ui,
+        tree: &std::path::Path,
+    ) -> Result<(), String> {
+        let run = |dry_run: &[&str]| {
+            let argv: Vec<String> = ["patch", "-p1"]
+                .iter()
+                .chain(dry_run)
+                // Named rather than only run there, so that the
+                // command as printed never touches the package.
+                .chain(&["-d", &tree.display().to_string()])
+                .chain(&["-f", "-s"])
+                .chain(how)
+                .chain(&["-i"])
                 .map(|s| s.to_string())
+                .chain([self.path.display().to_string()])
                 .collect();
-            if reverse {
-                argv.push("-R".to_string());
+            match run_harmless(ui, &argv, tree) {
+                Ok((0, out)) if out.trim().is_empty() => Ok(()),
+                Ok((_, out)) => Err(first_line(out.trim()).to_string()),
+                // patch(1) missing is not the package's fault.
+                Err(e) => Err(format!("could not run patch: {e}")),
             }
-            argv.push("-i".to_string());
-            argv.push(format!("debian/patches/{patch}"));
-            run_harmless(ui, &argv, repo)
         };
-        let state = match try_patch(false) {
-            Ok((0, out)) if out.trim().is_empty() => PatchState::Applies,
-            Ok((_, forward)) => match try_patch(true) {
-                Ok((0, out)) if out.trim().is_empty() => PatchState::AlreadyApplied,
-                _ => PatchState::Broken(first_line(forward.trim()).to_string()),
+        run(&["--dry-run"])?;
+        match keep {
+            true => run(&[]),
+            false => Ok(()),
+        }
+    }
+}
+
+/// Apply the series in order in `tree`. A patch that `in_tree` says
+/// was in the source, and has been taken off, goes back on for the
+/// ones after it.
+fn apply_series(
+    patches: &[SeriesPatch],
+    in_tree: &[bool],
+    ui: &crate::ui::Ui,
+    tree: &std::path::Path,
+) -> Vec<PatchState> {
+    let mut states = Vec::new();
+    for (at, patch) in patches.iter().enumerate() {
+        let shared = shares_a_file(patches, at);
+        let was_in_tree = in_tree.get(at).copied().unwrap_or(false);
+        let state = match was_in_tree && !shared {
+            true => PatchState::AlreadyApplied,
+            false => match patch.try_on(&[], shared, ui, tree) {
+                _ if was_in_tree => PatchState::AlreadyApplied,
+                Ok(()) => PatchState::Applies,
+                Err(why) => PatchState::Broken {
+                    why,
+                    after: applied_before(patches, &states, at),
+                },
             },
-            // patch(1) missing is not the package's fault.
-            Err(e) => PatchState::Broken(format!("could not run patch: {e}")),
         };
-        states.push((patch.to_string(), state));
+        states.push(state);
     }
     states
+}
+
+/// The patches applied before the one at `at` that it may build on:
+/// the ones changing a file it changes, and the ones those build on.
+fn applied_before(patches: &[SeriesPatch], states: &[PatchState], at: usize) -> Vec<String> {
+    let mut files = patches[at].files.clone();
+    let mut names = Vec::new();
+    for (patch, state) in patches[..at].iter().zip(states).rev() {
+        if *state == PatchState::Applies && !patch.files.is_disjoint(&files) {
+            files.extend(patch.files.iter().cloned());
+            names.push(patch.name.clone());
+        }
+    }
+    names.reverse();
+    names
+}
+
+/// Whether another patch changes a file the one at `at` does.
+fn shares_a_file(patches: &[SeriesPatch], at: usize) -> bool {
+    patches
+        .iter()
+        .enumerate()
+        .any(|(other, patch)| other != at && !patch.files.is_disjoint(&patches[at].files))
+}
+
+fn named(patches: &[SeriesPatch], states: Vec<PatchState>) -> Vec<(String, PatchState)> {
+    patches.iter().map(|p| p.name.clone()).zip(states).collect()
+}
+
+/// The files a patch names, as `patch -p1` finds them. A line of a hunk
+/// that looks like a file header adds a name no file has, which is
+/// harmless; one that leads out of the tree is left out.
+fn changed_files(patch: &str) -> BTreeSet<std::path::PathBuf> {
+    let mut files = BTreeSet::new();
+    let mut add = |name: &str, strip: bool| {
+        let name = unquote(name.split('\t').next().unwrap_or(name).trim_end());
+        let path = std::path::Path::new(&name);
+        let path: std::path::PathBuf = path.components().skip(usize::from(strip)).collect();
+        let inside = path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if inside && !path.as_os_str().is_empty() {
+            files.insert(path);
+        }
+    };
+    for line in patch.lines() {
+        if let Some(name) = line
+            .strip_prefix("--- ")
+            .or_else(|| line.strip_prefix("+++ "))
+        {
+            add(name, true);
+            // Without a tab before the date, the name ends at a space,
+            // unless it is in quotes.
+            if !name.contains('\t')
+                && !name.starts_with('"')
+                && let Some((name, _)) = name.split_once(' ')
+            {
+                add(name, true);
+            }
+        } else if let Some(name) = ["rename from ", "rename to ", "copy from ", "copy to "]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+        {
+            add(name, false);
+        } else if let Some(names) = line.strip_prefix("diff --git ") {
+            // Without spaces in the names, which is all a patch that
+            // only changes a mode or an empty file has to go by.
+            names.split(' ').for_each(|name| add(name, true));
+        }
+    }
+    files
+}
+
+/// A file name as git writes it in a patch: in quotes, with bytes in
+/// octal, when it is not plain ASCII.
+fn unquote(name: &str) -> String {
+    let Some(quoted) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) else {
+        return name.to_string();
+    };
+    let mut bytes = Vec::new();
+    let mut rest = quoted.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        rest = after;
+        if byte != b'\\' {
+            bytes.push(byte);
+            continue;
+        }
+        let octal = after
+            .get(..3)
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        if let Some(value) = octal {
+            bytes.push(value);
+            rest = &after[3..];
+        } else if let Some((&escaped, after)) = after.split_first() {
+            bytes.push(match escaped {
+                b'n' => b'\n',
+                b't' => b'\t',
+                other => other,
+            });
+            rest = after;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Copy the files the patches change into a temporary directory. One
+/// that is not there is a file a patch creates, or a patch that is
+/// broken, which patch(1) says.
+fn copy_patched_files(
+    patches: &[SeriesPatch],
+    repo: &std::path::Path,
+) -> Result<tempfile::TempDir, String> {
+    let tree = tempfile::tempdir().map_err(|e| format!("could not make a temp dir: {e}"))?;
+    let files: BTreeSet<_> = patches.iter().flat_map(|p| &p.files).collect();
+    for file in files {
+        let (from, to) = (repo.join(file), tree.path().join(file));
+        let Ok(meta) = std::fs::symlink_metadata(&from) else {
+            continue;
+        };
+        // A patch replacing a symlink to a directory names files under
+        // it, which are not there until it has.
+        let under_symlink = file
+            .ancestors()
+            .skip(1)
+            .any(|dir| tree.path().join(dir).is_symlink());
+        if under_symlink {
+            continue;
+        }
+        let copy = || -> std::io::Result<()> {
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // As a symlink, which patch(1) refuses to write through.
+            if meta.is_symlink() {
+                std::os::unix::fs::symlink(std::fs::read_link(&from)?, &to)
+            } else if meta.is_file() {
+                std::fs::copy(&from, &to).map(|_| ())
+            } else {
+                Ok(())
+            }
+        };
+        copy().map_err(|e| format!("could not copy {}: {e}", from.display()))?;
+    }
+    Ok(tree)
 }
 
 /// Every readable file directly in `debian/`, for the prose scan.
@@ -2239,6 +2525,231 @@ fn first_line(text: &str) -> &str {
 mod tests {
     use super::*;
 
+    fn broken_patch(why: &str, after: &[&str]) -> PatchState {
+        PatchState::Broken {
+            why: why.to_string(),
+            after: after.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_broken_patch_that_builds_on_others_is_shown_on_top_of_them() {
+        let states = [(
+            "c.diff".to_string(),
+            broken_patch("no", &["a.diff", "b.diff"]),
+        )];
+        assert_eq!(
+            patch_findings(&states, false, false)[0].command.as_deref(),
+            Some(
+                "cat debian/patches/a.diff debian/patches/b.diff debian/patches/c.diff \
+                 | git apply --check"
+            )
+        );
+    }
+
+    /// Each patch builds on the one before it, in `a.txt`; the last is
+    /// on its own. With the real patch(1), which a package build has
+    /// through dpkg-dev or rpm-build.
+    const STACK: [(&str, &str); 3] = [
+        (
+            "one.diff",
+            "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n top\n-zero\n+one\n end\n",
+        ),
+        (
+            "two.diff",
+            "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n top\n-one\n+two\n end\n",
+        ),
+        (
+            "other.diff",
+            "--- a/sub/b.txt\n+++ b/sub/b.txt\n@@ -1 +1 @@\n-b\n+c\n",
+        ),
+    ];
+
+    /// The state of each patch in [`STACK`], in a tree where `a.txt`
+    /// and `sub/b.txt` have these middle lines.
+    fn stack_states(a: &str, b: &str) -> Vec<PatchState> {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("debian/patches")).unwrap();
+        std::fs::create_dir(p.join("sub")).unwrap();
+        for (name, text) in STACK {
+            std::fs::write(p.join("debian/patches").join(name), text).unwrap();
+        }
+        let a = format!("top\n{a}\nend\n");
+        std::fs::write(p.join("a.txt"), &a).unwrap();
+        std::fs::write(p.join("sub/b.txt"), format!("{b}\n")).unwrap();
+        let ui = crate::ui::Ui {
+            explain: false,
+            dry_run: false,
+            quiet: true,
+        };
+        let series = "# a comment\none.diff\n\ntwo.diff -p1\nother.diff\n";
+        let states = patch_states(series, &ui, p).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(p.join("a.txt")).unwrap(),
+            a,
+            "the package's tree is left alone"
+        );
+        let names: Vec<&str> = states.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, STACK.map(|(name, _)| name));
+        states.into_iter().map(|(_, state)| state).collect()
+    }
+
+    #[test]
+    fn a_patch_is_tried_on_top_of_the_ones_before_it() {
+        use PatchState::Applies;
+        assert_eq!(stack_states("zero", "b"), [Applies, Applies, Applies]);
+    }
+
+    #[test]
+    fn patches_already_in_the_tree_are_told_from_broken_ones() {
+        use PatchState::{AlreadyApplied, Applies};
+        assert_eq!(
+            stack_states("two", "c"),
+            [AlreadyApplied, AlreadyApplied, AlreadyApplied]
+        );
+        // Only the first is in the source, as when upstream took it.
+        assert_eq!(stack_states("one", "b"), [AlreadyApplied, Applies, Applies]);
+    }
+
+    #[test]
+    fn a_patch_that_fits_nothing_is_broken_and_the_rest_still_tried() {
+        let states = stack_states("three", "b");
+        assert!(
+            matches!(&states[0], PatchState::Broken { after, .. } if after.is_empty()),
+            "{states:?}"
+        );
+        assert!(
+            matches!(&states[1], PatchState::Broken { .. }),
+            "{states:?}"
+        );
+        assert_eq!(states[2], PatchState::Applies);
+    }
+
+    /// patch(1) accepts a patch that only renames a file or changes
+    /// its mode whichever way round, so neither says it is applied.
+    #[test]
+    fn a_patch_without_hunks_is_only_in_the_tree_when_its_rename_is() {
+        let rename = "diff --git a/old.txt b/new.txt\nsimilarity index 100%\n\
+                      rename from old.txt\nrename to new.txt\n";
+        let edit = "--- a/old.txt 2026-01-01 00:00:00\n+++ b/old.txt 2026-01-02 00:00:00\n\
+                    @@ -1 +1 @@\n-a\n+b\n";
+        let mode = "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n";
+        let states = |file: &str, text: &str, broken: bool| -> Vec<PatchState> {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path();
+            std::fs::create_dir_all(p.join("debian/patches")).unwrap();
+            std::fs::write(p.join("run"), "").unwrap();
+            std::fs::write(p.join(file), text).unwrap();
+            for (name, text) in [
+                ("edit", edit),
+                ("rename", rename),
+                ("mode", mode),
+                ("broken", "--- a/none\n+++ b/none\n@@ -1 +1 @@\n-x\n+y\n"),
+            ] {
+                std::fs::write(p.join("debian/patches").join(name), text).unwrap();
+            }
+            let series = match broken {
+                true => "edit\nrename\nmode\nbroken\n",
+                false => "edit\nrename\nmode\n",
+            };
+            let ui = crate::ui::Ui {
+                explain: false,
+                dry_run: false,
+                quiet: true,
+            };
+            let states = patch_states(series, &ui, p).unwrap();
+            states.into_iter().map(|(_, state)| state).collect()
+        };
+        use PatchState::{AlreadyApplied, Applies};
+        let unapplied = states("old.txt", "a\n", true);
+        assert_eq!(unapplied[..3], [Applies, Applies, Applies]);
+        assert!(matches!(unapplied[3], PatchState::Broken { .. }));
+        assert_eq!(
+            states("new.txt", "b\n", false),
+            [AlreadyApplied, AlreadyApplied, Applies]
+        );
+    }
+
+    #[test]
+    fn a_patch_can_replace_a_symlink_to_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("debian/patches")).unwrap();
+        std::fs::create_dir(p.join("real")).unwrap();
+        std::fs::write(p.join("real/f"), "a\n").unwrap();
+        std::os::unix::fs::symlink("real", p.join("lnk")).unwrap();
+        std::fs::write(
+            p.join("debian/patches/x"),
+            "diff --git a/lnk b/lnk\ndeleted file mode 120000\n--- a/lnk\n+++ /dev/null\n\
+             @@ -1 +0,0 @@\n-real\n\\ No newline at end of file\n\
+             diff --git a/lnk/f b/lnk/f\nnew file mode 100644\n--- /dev/null\n+++ b/lnk/f\n\
+             @@ -0,0 +1 @@\n+b\n",
+        )
+        .unwrap();
+        let patches = [SeriesPatch::read(p, "x")];
+        let tree = copy_patched_files(&patches, p).unwrap();
+        assert!(tree.path().join("lnk").is_symlink());
+        assert!(!tree.path().join("real/f").exists());
+    }
+
+    #[test]
+    fn a_broken_patch_names_the_ones_it_was_tried_on_top_of() {
+        let patch = |name: &str, files: &[&str]| SeriesPatch {
+            name: name.to_string(),
+            path: name.into(),
+            files: files.iter().map(std::path::PathBuf::from).collect(),
+            has_hunks: true,
+            renames: Vec::new(),
+        };
+        let patches = [
+            patch("a", &["x"]),
+            patch("unrelated", &["z"]),
+            patch("broken", &["y"]),
+            patch("b", &["x", "y"]),
+            patch("c", &["y"]),
+        ];
+        let states = [
+            PatchState::Applies,
+            PatchState::Applies,
+            broken_patch("no", &[]),
+            PatchState::Applies,
+        ];
+        assert_eq!(applied_before(&patches, &states, 4), ["a", "b"]);
+    }
+
+    #[test]
+    fn the_files_of_a_patch_are_read_from_every_kind_of_header() {
+        let files = |patch: &str| -> Vec<String> {
+            changed_files(patch)
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect()
+        };
+        assert_eq!(
+            files("--- a/x.c\t2026-01-01 00:00:00\n+++ b/dir/my file.c\t2026-01-01\n@@ -1 +1 @@\n"),
+            ["dir/my file.c", "x.c"]
+        );
+        assert_eq!(files("--- /dev/null\n+++ b/new.c\n"), ["dev/null", "new.c"]);
+        assert_eq!(
+            files("diff --git a/run b/run\nold mode 100644\nnew mode 100755\n"),
+            ["run"]
+        );
+        assert_eq!(
+            files("rename from old.c\nrename to new.c\n"),
+            ["new.c", "old.c"]
+        );
+        assert_eq!(
+            files("--- \"a/caf\\303\\251 \\\"x\\\".c\"\n"),
+            ["café \"x\".c"]
+        );
+        assert_eq!(
+            files("--- a/x.c 2026-01-01 00:00:00\n"),
+            ["x.c", "x.c 2026-01-01 00:00:00"]
+        );
+        assert!(files("--- a/../../etc/passwd\n+++ b/../x\n").is_empty());
+    }
+
     fn names(findings: &[Finding]) -> Vec<&str> {
         findings.iter().map(|f| f.check.as_str()).collect()
     }
@@ -2526,7 +3037,7 @@ mod tests {
         );
         // A patch that applies in neither direction is broken
         // wherever it is found.
-        let broken = [("x.patch".to_string(), PatchState::Broken("failed".into()))];
+        let broken = [("x.patch".to_string(), broken_patch("failed", &[]))];
         assert_eq!(
             names(&patch_findings(&broken, false, true)),
             ["patch-does-not-apply"]
@@ -3199,7 +3710,7 @@ mod tests {
             ("good.patch".to_string(), PatchState::Applies),
             (
                 "stale.patch".to_string(),
-                PatchState::Broken("1 out of 1 hunk FAILED".into()),
+                broken_patch("1 out of 1 hunk FAILED", &[]),
             ),
         ];
         let found = patch_findings(&states, true, false);
