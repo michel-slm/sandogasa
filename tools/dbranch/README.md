@@ -381,7 +381,12 @@ at all, it restores from what is here.
   one that has diverged is left as it is, with a warning;
 - the `pristine-tar` entry is `pristine-tar commit` of the archive's
   own tarball, downloaded and checked as the source stage does (it
-  asks first), dated the same, so it regenerates the pool's bytes.
+  asks first), dated the same, so it regenerates the pool's bytes. An
+  entry counts only when it is for the file the archive's `.dsc` names
+  (`rmadison -a source`, then the `.dsc` from the pool): with one for
+  `.orig.tar.gz` where the archive has `.orig.tar.xz`, the archive's is
+  added beside it. When the archive doesn't have that upstream version,
+  or can't be read, any compression counts.
 
 When no merge names the tag, the tarball is imported afresh with
 `gbp import-orig --no-merge`, onto the upstream branch; without one,

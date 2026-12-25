@@ -1092,3 +1092,117 @@ fn a_branch_pushed_to_a_fork_is_compared_with_the_remote_it_tracks() {
     );
     assert!(out.contains("Fetch fork, to check"), "{out}");
 }
+
+/// Have the archive list `orig`, with the checksum of the local file of
+/// that name, as damo 1.0-1's.
+fn archive_has(dir: &tempfile::TempDir, orig: &str) {
+    // Its signature is listed too, as if it had the same contents.
+    let signature = dir.path().join(format!("{orig}.asc"));
+    std::fs::copy(dir.path().join(orig), signature).unwrap();
+    let sum = Command::new("sha256sum")
+        .arg(dir.path().join(orig))
+        .output()
+        .unwrap();
+    let sum = String::from_utf8_lossy(&sum.stdout);
+    let sum = sum.split_whitespace().next().unwrap();
+    std::fs::write(
+        dir.path().join("rmadison.out"),
+        "damo | 1.0-1 | unstable | source\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("archive.dsc"),
+        format!(
+            "Format: 3.0 (quilt)\nSource: damo\nVersion: 1.0-1\nChecksums-Sha256:\n \
+             {sum} 10 {orig}\n {sum} 10 {orig}.asc\n {sum} 10 damo_1.0-1.debian.tar.xz\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// [`complete_import`], whose `pristine-tar` entry is the `.tar.gz`'s,
+/// with the archive's orig being the `.tar.xz` next to the repository.
+fn entry_in_another_compression() -> tempfile::TempDir {
+    let dir = complete_import();
+    let orig = "damo_1.0.orig.tar.xz";
+    std::fs::rename(
+        dir.path().join("damo_1.0.orig.tar.gz"),
+        dir.path().join(orig),
+    )
+    .unwrap();
+    archive_has(&dir, orig);
+    dir
+}
+
+#[test]
+fn an_entry_in_another_compression_than_the_archives_is_not_enough() {
+    let dir = entry_in_another_compression();
+    let (ok, out, calls) = fixup(&dir, &["--explain"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("pristine-tar's entry for the archive's damo_1.0.orig.tar.xz"),
+        "{out}"
+    );
+    assert!(
+        calls.contains("pristine-tar commit ../damo_1.0.orig.tar.xz upstream/1.0"),
+        "{calls}"
+    );
+    // The archive is asked once.
+    assert_eq!(calls.matches("rmadison").count(), 1, "{calls}");
+    // The tag and branch were there, so are left alone.
+    assert!(!out.contains("git tag"), "{out}");
+}
+
+#[test]
+fn an_update_stops_at_an_entry_in_another_compression_too() {
+    let dir = entry_in_another_compression();
+    let (ok, out, calls) = update(&dir, &[]);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains(
+            "the import of upstream 1.0 is incomplete (pristine-tar's entry for the \
+             archive's damo_1.0.orig.tar.xz)"
+        ),
+        "{out}"
+    );
+    assert!(!calls.contains("import-orig"), "{calls}");
+}
+
+#[test]
+fn an_entry_for_the_archives_orig_is_complete() {
+    let dir = complete_import();
+    archive_has(&dir, "damo_1.0.orig.tar.gz");
+    let (ok, out, calls) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    assert!(!out.contains("Restore"), "{out}");
+    assert!(!calls.contains("pristine-tar"), "{calls}");
+}
+
+#[test]
+fn an_entry_counts_when_the_archive_has_no_such_version() {
+    let dir = entry_in_another_compression();
+    std::fs::write(
+        dir.path().join("rmadison.out"),
+        "damo | 0.9-1 | unstable | source\n",
+    )
+    .unwrap();
+    let (ok, out, calls) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    assert!(!calls.contains("pristine-tar"), "{calls}");
+}
+
+#[test]
+fn a_dry_run_says_when_an_entry_would_be_added() {
+    let dir = entry_in_another_compression();
+    let (ok, out, calls) = fixup(&dir, &["--dry-run"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("Check that pristine-tar has an entry for the archive's orig tarball"),
+        "{out}"
+    );
+    assert!(
+        out.contains("a real run adds one (pristine-tar commit)"),
+        "{out}"
+    );
+    assert!(calls.is_empty(), "{calls}");
+}

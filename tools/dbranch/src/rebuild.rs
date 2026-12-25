@@ -1740,7 +1740,9 @@ enum RestoreFor {
 /// - the tag gets gbp's message and signing, and the tag and the
 ///   `pristine-tar` commit the upstream commit's date;
 /// - the `pristine-tar` delta is made from the archive's tarball, so it
-///   regenerates the pool's bytes.
+///   regenerates the pool's bytes. An entry for another compression
+///   than the archive's is no use for that, so it doesn't count; it is
+///   kept beside the one added.
 ///
 /// Only when no merge names the tag is the tarball imported afresh,
 /// with `gbp import-orig --no-merge`. A package packaged from
@@ -1769,19 +1771,32 @@ fn restore_upstream(
 
     let prefix = format!("{package}_{upstream_version}.orig.tar.");
     let tag_commit = || git::rev_parse(repo, &format!("{tag}^{{commit}}"));
-    let has_pristine_tar = || {
-        !pristine_tar
-            || git::top_level_names(repo, "refs/heads/pristine-tar")
+    // Read once, and only when there is an entry to compare.
+    let mut archives: Option<Vec<ArchiveOrigs>> = None;
+    let mut has_pristine_tar = || -> Result<bool, Box<dyn std::error::Error>> {
+        if !pristine_tar {
+            return Ok(true);
+        }
+        let entries = git::top_level_names(repo, "refs/heads/pristine-tar");
+        if !entries.iter().any(|n| n.starts_with(&prefix)) {
+            return Ok(false);
+        }
+        if archives.is_none() {
+            archives = Some(archive_origs(ui, repo, OrigFor::Entry)?);
+        }
+        let theirs = main_origs(archives.as_deref().unwrap_or_default(), &prefix);
+        Ok(theirs.is_empty()
+            || theirs
                 .iter()
-                .any(|n| n.starts_with(&prefix))
+                .any(|orig| entries.contains(&format!("{orig}.delta"))))
     };
     let branch_ok = |commit: &str| {
         git::rev_parse(repo, &format!("refs/heads/{upstream}")).is_some()
             && git::is_ancestor(repo, commit, &format!("refs/heads/{upstream}"))
     };
-    let complete = || tag_commit().is_some_and(|c| branch_ok(&c)) && has_pristine_tar();
+    let refs_ok = || tag_commit().is_some_and(|c| branch_ok(&c));
     // Nothing missing here: no remote is needed, nor looked at.
-    if complete() {
+    if refs_ok() && has_pristine_tar()? {
         return Ok(());
     }
 
@@ -1804,12 +1819,12 @@ fn restore_upstream(
             ui.run_required(&plan::git_fetch_tags_argv(remote), repo)?;
         }
         bring_in_release_branches(ui, repo, remote, branch, &cfg, &version)?;
-        if complete() {
+        if refs_ok() && has_pristine_tar()? {
             return Ok(());
         }
     }
     let tag_commit = tag_commit();
-    let has_pristine_tar = has_pristine_tar();
+    let has_pristine_tar = has_pristine_tar()?;
     let commit = match &tag_commit {
         Some(c) => Some(c.clone()),
         None => git::merged_upstream_commit(repo, branch, &tag),
@@ -1822,7 +1837,11 @@ fn restore_upstream(
         missing.push(format!("{upstream} at that tag"));
     }
     if !has_pristine_tar {
-        missing.push(format!("pristine-tar's entry for {upstream_version}"));
+        let theirs = main_origs(archives.as_deref().unwrap_or_default(), &prefix);
+        missing.push(match theirs.last() {
+            Some(orig) => format!("pristine-tar's entry for the archive's {orig}"),
+            None => format!("pristine-tar's entry for {upstream_version}"),
+        });
     }
     let r#where = match &remote {
         Some(r) => format!("here and on {r}"),
@@ -1869,6 +1888,7 @@ fn restore_upstream(
             repo,
             &package,
             &upstream_version,
+            archives,
             assume_yes,
         )?),
         false => None,
@@ -1979,15 +1999,21 @@ fn restored_note(purpose: RestoreFor, flag: &str, remote: Option<&str>, tag: &st
 /// checked when the local one is missing or differs (see
 /// [`ensure_archive_orig`], which asks first), else the local one when
 /// the archive does not have this upstream version. Its path is
-/// relative to the repository (`../<name>`).
+/// relative to the repository (`../<name>`). `archives` is what
+/// [`archive_origs`] found, when it was asked already.
 fn archive_orig_for_restore(
     ui: &Ui,
     repo: &Path,
     package: &str,
     upstream_version: &str,
+    archives: Option<Vec<ArchiveOrigs>>,
     assume_yes: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let archives = archive_origs(ui, repo, OrigFor::Restore)?;
+    let archives = match archives {
+        // A dry run reads nothing, and narrates what follows here.
+        Some(archives) if !ui.dry_run => archives,
+        _ => archive_origs(ui, repo, OrigFor::Restore)?,
+    };
     if archives.is_empty() && !ui.dry_run {
         eprintln!(
             "note: the archive has no orig tarball for {package} {upstream_version}, \
@@ -2363,10 +2389,12 @@ fn commit_copyright(
 /// What the archive's orig tarball is fetched for, which sets how
 /// [`archive_origs`] and [`ensure_archive_orig`] word their steps and
 /// prompt: a build the upload will leave the orig out of, or `fixup`
-/// restoring an upstream import from it.
+/// restoring an upstream import from it, or first checking that the
+/// `pristine-tar` entry there is is for it.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum OrigFor {
     Build,
+    Entry,
     Restore,
 }
 
@@ -2375,7 +2403,7 @@ impl OrigFor {
     fn ours(self) -> &'static str {
         match self {
             OrigFor::Build => "this build's",
-            OrigFor::Restore => "the local one",
+            OrigFor::Entry | OrigFor::Restore => "the local one",
         }
     }
 }
@@ -2415,6 +2443,7 @@ fn archive_origs(
     }
     ui.step(match purpose {
         OrigFor::Build => "Check that the orig tarball is the archive's, which the upload leaves out",
+        OrigFor::Entry => "Check that pristine-tar has an entry for the archive's orig tarball",
         OrigFor::Restore => {
             "Check the orig tarball against the archive's, the bytes the restored refs are made from"
         }
@@ -2425,6 +2454,14 @@ fn archive_origs(
         // What a real run does with rmadison's answer.
         let pool = format!("{}/{}", ao::MIRROR, ao::pool_dir("<area>", &package));
         ui.show_command(&ao::curl_argv(&format!("{pool}/{package}_<version>.dsc")));
+        if purpose == OrigFor::Entry {
+            eprintln!(
+                "note: when the archive has this upstream version and pristine-tar has no \
+                 entry for the orig tarball its .dsc lists, a real run adds one (pristine-tar \
+                 commit), from the archive's tarball"
+            );
+            return Ok(Vec::new());
+        }
         ui.show_command(&ao::sha256sum_argv(&format!(
             "../{package}_<upstream>.orig.tar.<ext>"
         )));
@@ -2461,6 +2498,16 @@ fn archive_origs(
         found.push((archive, origs));
     }
     Ok(found)
+}
+
+/// The names of the orig tarballs in `archives`, without components and
+/// signatures, for `prefix` (`<package>_<version>.orig.tar.`).
+fn main_origs<'a>(archives: &'a [ArchiveOrigs], prefix: &str) -> Vec<&'a str> {
+    let origs = archives.iter().flat_map(|(_, origs)| origs);
+    origs
+        .map(|orig| orig.name.as_str())
+        .filter(|name| name.starts_with(prefix) && !name.ends_with(".asc"))
+        .collect()
 }
 
 /// A file's SHA-256, by `sha256sum` (narrated, as it is part of the
@@ -2538,7 +2585,7 @@ fn ensure_archive_orig(
             listed.join(", "),
             archive.version
         ),
-        OrigFor::Restore => println!(
+        OrigFor::Entry | OrigFor::Restore => println!(
             "The archive has {} for {package} {upstream} ({}), and here there is {here}: \
              the restored refs are made from the archive's, so pristine-tar regenerates the \
              pool's bytes.",

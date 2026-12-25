@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### dbranch fixup adds the pristine-tar entry the archive's orig needs
+
+fnlfmt 0.4.0-1's `pristine-tar` branch had an entry for
+`fnlfmt_0.4.0.orig.tar.gz`, while the archive has the `.tar.xz`, so the
+archive's tarball couldn't be recreated from git. `dbranch fixup` took
+the `.tar.gz` entry as the one it looks for and did nothing.
+
+`fixup` now compares the entry with the file name in the archive's
+`.dsc`, and adds one made from the archive's tarball when it is for
+another compression. `update` offers the same before it imports. When
+the archive doesn't have that upstream version or can't be read, any
+entry counts, as before (Fixes #403).
+
 ### dbranch fixup and update offer to catch up with the remote
 
 In a checkout behind its packaging remote, `dbranch fixup` did nothing
