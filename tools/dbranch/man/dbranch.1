@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH dbranch 1 2026-12-24 "sandogasa 0.29.1" "Sandogasa Manual"
+.TH dbranch 1 2026-12-25 "sandogasa 0.29.1" "Sandogasa Manual"
 .SH NAME
 dbranch \- Propagate a Debian package across its Ubuntu PPA and Debian branches
 .SH SYNOPSIS
@@ -277,7 +277,7 @@ Bugs to look up in detail, instead of listing any (up to 20)
 .SS dbranch fixup
 \fBdbranch fixup\fR [\fB\-\-dry\-run\fR] [\fB\-\-explain\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-remote\fR] [\fB\-C\fR|\fB\-\-repo\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIBRANCH\fR]
 .PP
-Fix up existing branch(es): gbp.conf, salsa\-ci.yml, and on the Debian branch the upstream tag, branch and pristine\-tar entry the current version\*(Aqs import left out
+Fix up existing branch(es): gbp.conf, salsa\-ci.yml, and on the Debian branch the upstream tag, branch and pristine\-tar entry the current version\*(Aqs import left out, after offering to catch up with its remote
 .TP
 \fB\-\-dry\-run\fR
 Print the commands without running anything (a tutorial)

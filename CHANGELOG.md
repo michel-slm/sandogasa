@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### dbranch fixup and update offer to catch up with the remote
+
+In a checkout behind its packaging remote, `dbranch fixup` did nothing
+and said nothing. libkdumpfile 0.5.6-1 was on salsa without its upstream
+tag and `pristine-tar` entry, but a checkout 9 commits behind still had
+0.5.5-3 on top, whose import was complete. `dbranch update` could
+likewise import a release the remote already had.
+
+Both now fetch the remote first, and offer to fast-forward a Debian
+branch that is behind it (default yes; `update --yes` does it). Without
+a terminal, or when declined, they stop and print the command, and they
+stop when the two have diverged. `update` does this in a run that
+imports, or that builds the source package and tags it (Fixes #406).
+
 ### dbranch find-nmu looks up a bug in detail
 
 A release-critical bug that `dbranch find-nmu` lists still had to be

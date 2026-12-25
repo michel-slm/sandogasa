@@ -494,6 +494,19 @@ pub fn git_fetch_fast_forward_argv(remote: &str, branch: &str) -> Vec<String> {
     argv(&["git", "fetch", remote, &format!("{branch}:{branch}")])
 }
 
+/// `git merge --ff-only <remote>/<branch>` — the same for the branch
+/// that is checked out, whose files move with it. `--no-stat`, as a new
+/// upstream release changes hundreds of files.
+pub fn git_merge_ff_only_argv(remote: &str, branch: &str) -> Vec<String> {
+    argv(&[
+        "git",
+        "merge",
+        "--ff-only",
+        "--no-stat",
+        &format!("{remote}/{branch}"),
+    ])
+}
+
 /// [`gbp_dch_release_argv`] plus `-N <version>` and a `debian/` path:
 /// the new-upstream entry for a release merged from upstream's git,
 /// where the version comes from the tag rather than a tarball name.

@@ -217,6 +217,18 @@ timestamp in the same session.
   the stage pushes what the remote still lacks. The check before a
   run's first stage allows no exception, since before an import or a
   merge the tip still carries the previous release's tag.
+- **`fixup` and an importing `update` catch the Debian branch up with
+  its remote before anything else** (`catch_up`, #406). `fixup` goes by
+  the top changelog entry, so on a branch that is behind it checked an
+  old release, found it complete and said nothing (libkdumpfile
+  0.5.6-1). It also commits to the branch (`salsa-ci.yml`), which would
+  make the two diverge. `update` also makes the offer in a run with
+  `source` and `tag`. One that uploads an earlier source package still
+  stops: fast-forwarded, the tag would go on commits the package was not
+  built from. The branch is compared with the remote it tracks, not a
+  `pushRemote` such as a fork, which a run that tags checks as well.
+  Later steps are told which remote was fetched and don't fetch it
+  again; only the tag stage does, for anything pushed meanwhile.
 - **`fixup` restores a missing upstream import from the commit the
   Debian branch merged, not by importing the tarball again**, so the
   restored tag points at the commit already in the Debian branch's

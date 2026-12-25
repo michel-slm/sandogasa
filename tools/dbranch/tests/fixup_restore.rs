@@ -175,7 +175,7 @@ fn stubs(state: &Path) -> tempfile::TempDir {
     // uscan finds nothing newer.
     let up_to_date = state.join("up-to-date");
     let up_to_date = up_to_date.display();
-    for name in ["gbp", "pristine-tar", "uscan"] {
+    for name in ["gbp", "pristine-tar", "uscan", "dh"] {
         sandogasa_config::test_support::install_stand_in(
             &dir.path().join(name),
             &format!(
@@ -809,9 +809,11 @@ fn an_update_linked_to_upstream_tags_with_no_upstream_remote_fetches_the_packagi
         ),
         "{out}"
     );
-    let fetch = out.find("Fetch origin's tags, which may hold").expect(&out);
+    let fetch = out.find("$ git fetch --tags origin").expect(&out);
     let import = out.find("gbp import-orig --uscan").expect(&out);
     assert!(fetch < import, "{out}");
+    // Fetched before any work, and not again.
+    assert_eq!(out.matches("$ git fetch --tags origin").count(), 1, "{out}");
     assert!(calls.starts_with("gbp import-orig --uscan"), "{calls}");
 }
 
@@ -929,4 +931,164 @@ fn the_packaging_branch_is_known_whatever_files_gbp_is_told_to_read() {
     let (ok, out, _) = run_with(&dir, "fixup", &["--dry-run"], home.to_str().unwrap());
     assert!(ok, "{out}");
     assert!(out.contains("$ git branch upstream upstream/1.0"), "{out}");
+}
+
+/// Take the local `main` back to its first commit, so it is behind
+/// `origin`'s, which has everything.
+fn fall_behind(dir: &tempfile::TempDir) -> String {
+    let p = &dir.path().join("pkg");
+    let tip = git_out(p, &["rev-parse", "main"]).unwrap();
+    // An entry for a release this checkout does not have yet.
+    let changelog = p.join("debian/changelog");
+    let old = std::fs::read_to_string(&changelog).unwrap();
+    std::fs::write(
+        &changelog,
+        format!("{}\n{old}", old.replace("1.0-1", "1.0-2")),
+    )
+    .unwrap();
+    git(p, &["commit", "-qam", "release 1.0-2"]);
+    git(p, &["push", "-q", "origin", "main"]);
+    git(p, &["reset", "-q", "--hard", &tip]);
+    // As after a clone that has not fetched since.
+    git(p, &["update-ref", "refs/remotes/origin/main", &tip]);
+    tip
+}
+
+#[test]
+fn a_checkout_behind_its_remote_stops_with_the_command_that_catches_up() {
+    let dir = complete_import();
+    let tip = fall_behind(&dir);
+    let p = &dir.path().join("pkg");
+    for command in ["fixup", "update"] {
+        let (ok, out, calls) = match command {
+            "fixup" => fixup(&dir, &[]),
+            _ => update(&dir, &[]),
+        };
+        assert!(!ok, "{out}");
+        assert!(
+            out.contains(
+                "main is 1 commit behind origin/main; fast-forward it first \
+                 (git merge --ff-only --no-stat origin/main), then rerun"
+            ),
+            "{out}"
+        );
+        assert!(calls.is_empty(), "{calls}");
+        assert_eq!(git_out(p, &["rev-parse", "main"]).as_ref(), Some(&tip));
+    }
+}
+
+#[test]
+fn an_update_with_yes_catches_up_before_importing() {
+    let dir = complete_import();
+    fall_behind(&dir);
+    let p = &dir.path().join("pkg");
+    let (ok, out, calls) = update(&dir, &["--yes", "--explain"]);
+    assert!(ok, "{out}");
+    let forward = out
+        .find("git merge --ff-only --no-stat origin/main")
+        .expect(&out);
+    let import = out.find("gbp import-orig --uscan").expect(&out);
+    assert!(forward < import, "{out}");
+    assert!(calls.starts_with("gbp import-orig --uscan"), "{calls}");
+    assert_eq!(
+        git_out(p, &["rev-parse", "main"]),
+        git_out(p, &["rev-parse", "origin/main"])
+    );
+}
+
+#[test]
+fn a_branch_not_checked_out_is_caught_up_too() {
+    let dir = complete_import();
+    fall_behind(&dir);
+    let p = &dir.path().join("pkg");
+    git(p, &["switch", "-q", "-c", "other"]);
+    let (ok, out, _) = update(&dir, &["--yes", "--explain", "main"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("git fetch origin main:main"), "{out}");
+}
+
+#[test]
+fn a_dry_run_behind_the_remote_narrates_catching_up() {
+    let dir = complete_import();
+    let tip = fall_behind(&dir);
+    let p = &dir.path().join("pkg");
+    // A dry run fetches nothing, so goes by the last fetch.
+    git(p, &["fetch", "-q", "origin"]);
+    let (ok, out, _) = fixup(&dir, &["--dry-run"]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("git merge --ff-only --no-stat origin/main"),
+        "{out}"
+    );
+    assert!(
+        out.contains("the steps below are for main as it is"),
+        "{out}"
+    );
+    assert_eq!(git_out(p, &["rev-parse", "main"]), Some(tip));
+}
+
+#[test]
+fn a_branch_that_diverged_from_its_remote_stops_before_any_change() {
+    let dir = complete_import();
+    fall_behind(&dir);
+    let p = &dir.path().join("pkg");
+    git(p, &["commit", "-q", "--allow-empty", "-m", "local"]);
+    let tip = git_out(p, &["rev-parse", "main"]);
+    // What fixup would otherwise commit.
+    let (ok, out, _) = fixup(&dir, &[]);
+    assert!(!ok, "{out}");
+    assert!(out.contains("main and origin/main have diverged"), "{out}");
+    assert_eq!(git_out(p, &["rev-parse", "main"]), tip);
+}
+
+#[test]
+fn a_remote_that_cannot_be_fetched_is_a_warning() {
+    let dir = complete_import();
+    let p = &dir.path().join("pkg");
+    let gone = dir.path().join("gone.git");
+    git(p, &["remote", "set-url", "origin", gone.to_str().unwrap()]);
+    let (ok, out, _) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    assert!(out.contains("warning: could not fetch origin"), "{out}");
+    // And without a remote, there is nothing to compare with.
+    git(p, &["remote", "remove", "origin"]);
+    let (ok, out, _) = fixup(&dir, &[]);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("note: no packaging remote to compare main with"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_remote_is_fetched_once() {
+    let dir = fixture();
+    merge_upstream(&dir, "Update upstream source from tag 'upstream/1.0'");
+    let (ok, out, _) = fixup(&dir, &["--explain"]);
+    assert!(ok, "{out}");
+    assert_eq!(out.matches("$ git fetch --tags origin").count(), 1, "{out}");
+}
+
+#[test]
+fn a_branch_pushed_to_a_fork_is_compared_with_the_remote_it_tracks() {
+    let dir = complete_import();
+    fall_behind(&dir);
+    let p = &dir.path().join("pkg");
+    // The fork has what the local branch has, and no more.
+    let fork = dir.path().join("fork.git");
+    git(dir.path(), &["init", "-q", "--bare", "fork.git"]);
+    git(p, &["remote", "add", "fork", fork.to_str().unwrap()]);
+    git(p, &["push", "-q", "fork", "main"]);
+    git(p, &["config", "branch.main.pushRemote", "fork"]);
+    let (ok, out, calls) = run(&dir, "update", &["--stage", "import,tag"]);
+    assert!(!ok, "{out}");
+    assert!(out.contains("main is 1 commit behind origin/main"), "{out}");
+    assert!(calls.is_empty(), "{calls}");
+    // Caught up, the fork is looked at too.
+    let (_, out, _) = run(
+        &dir,
+        "update",
+        &["--stage", "import,tag", "--yes", "--explain"],
+    );
+    assert!(out.contains("Fetch fork, to check"), "{out}");
 }

@@ -347,17 +347,25 @@ upstream's own mainline, which gbp otherwise looks for under the
 branch name `upstream`. It checks each branch out, adjusts, and
 commits what changed (idempotent; defaults to the current branch).
 
-On the Debian packaging branch, `fixup` also restores what the import
-of the top changelog version's upstream left out, when a maintainer
-never pushed it: the upstream tag, the upstream branch at that tag,
-and the `pristine-tar` entry for the orig tarball. The Debian branch
-is left alone. When something is missing here, it first runs
-`git fetch --tags <remote>` and tracks or fast-forwards the upstream
-and `pristine-tar` branches the remote has, so only what exists
-nowhere is made, and recreates that as `gbp import-orig` made it. With
-several remotes and none it can pick, it stops before making anything
-and asks for `--remote`; with no remote at all, it restores from what
-is here.
+On the Debian packaging branch, `fixup` first runs
+`git fetch --tags <remote>`. If the remote's branch has commits the
+local one lacks, it says how many and offers to fast-forward to them
+(default yes) before changing anything. Declined, or without a terminal,
+it stops and prints the command. If the two have diverged, it stops:
+merge or rebase first. A remote that can't be fetched is a warning, and
+the last fetch is used. The remote is the one the branch tracks, or
+`--remote`.
+
+On that branch, `fixup` also restores what the import of the top
+changelog version's upstream left out, when a maintainer never pushed
+it: the upstream tag, the upstream branch at that tag, and the
+`pristine-tar` entry for the orig tarball. The Debian branch is left
+alone. When something is missing here, it first tracks or
+fast-forwards the upstream and `pristine-tar` branches the remote has,
+so only what exists nowhere is made, and recreates that as
+`gbp import-orig` made it. With several remotes and none it can pick,
+it stops before making anything and asks for `--remote`; with no remote
+at all, it restores from what is here.
 
 - the upstream commit is the one the Debian branch merged, found by
   gbp's merge message (`Update upstream source from tag '<tag>'`, or
@@ -401,6 +409,13 @@ the tarball is reproducible from git and never downloaded (an orig for
 that upstream version already next to the repo — a `-2` — is noted and
 the step skipped, with no command). The
 upstream remote is never a push candidate.
+
+A run that imports, or that builds the source package and tags it, first
+fetches the packaging remote and offers to fast-forward a branch that is
+behind it, as `fixup` does; `--yes` does it without asking. When the run
+tags, a remote that can't be fetched stops it. A run that uploads a
+source package built earlier and tags it stops when the branch is
+behind, since the tag belongs on the commit it was built from.
 
 Before importing a tarball, the import stage checks that the last
 import, of the top changelog version's upstream, is complete: what

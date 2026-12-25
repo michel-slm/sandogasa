@@ -551,6 +551,31 @@ fn remote_candidates(
     Ok(if holding.is_empty() { others } else { holding })
 }
 
+/// The remote whose copy of the Debian branch the local one follows:
+/// `explicit`, else the one it tracks (not a `pushRemote` such as a
+/// fork), else the only one it could be on. `None` when there is none,
+/// or no telling which; upstream's (`exclude`, or named `upstream`)
+/// holds upstream's packaging, not ours.
+fn packaging_remote(
+    repo: &Path,
+    branch: &str,
+    explicit: Option<&str>,
+    exclude: Option<&str>,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let candidates = remote_candidates(repo, branch, explicit, exclude)?;
+    if explicit.is_some() {
+        return Ok(candidates.into_iter().next());
+    }
+    let ours = |r: &String| r != "upstream" && Some(r.as_str()) != exclude;
+    if let Some(tracked) = git::branch_tracked_remote(repo, branch) {
+        return Ok(Some(tracked).filter(ours));
+    }
+    match <[String; 1]>::try_from(candidates) {
+        Ok([one]) => Ok(Some(one).filter(ours)),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Settle which remote `target` is pushed to and has its CI configured:
 /// the single [`remote_candidates`] entry, or the user's pick among
 /// several (interactive only — otherwise ask for `--remote`).
@@ -662,16 +687,26 @@ pub fn fixup(
         // codename, falls through to Ppa, and writes the PPA preset
         // into a branch that wants the plain template. Its files need
         // no remote, where a rebuild branch's fixup resolves one to
-        // find its counterpart; restore_upstream looks for one only
-        // when the upstream import is incomplete here.
+        // find its counterpart.
         if debian_packaging_branch(repo).as_deref() == Some(target.as_str()) {
             ui.step(&format!("Fix up {target}"));
             if git::current_branch(repo)? != *target {
                 ui.run_required(&plan::checkout_argv(target), repo)?;
             }
+            // First, as the rest commits to the branch, and reads its
+            // changelog for what may be missing.
+            let packaging = packaging_remote(repo, target, remote, None)?;
+            let fetched = catch_up(ui, repo, target, packaging.as_deref(), CatchUp::default())?;
             ensure_salsa_ci(ui, repo, target, true)?;
             ensure_upstream_branch(ui, repo)?;
-            restore_upstream(ui, repo, target, remote, RestoreFor::Fixup)?;
+            restore_upstream(
+                ui,
+                repo,
+                target,
+                remote,
+                fetched.as_deref(),
+                RestoreFor::Fixup,
+            )?;
             continue;
         }
         let remote = resolve_remote(ui, repo, target, remote, None)?;
@@ -731,7 +766,7 @@ pub fn update(
     // Packaging from upstream's git (an upstream remote + gbp.conf's
     // upstream-tag) swaps the import for a merge and adds export-orig
     // to the source stage; detected once, cheaply, before any work.
-    let upstream_git = upstream::detect(repo, opts.upstream_remote.as_deref())?;
+    let mut upstream_git = upstream::detect(repo, opts.upstream_remote.as_deref())?;
     // glab is only needed when the push stage actually waits on CI.
     let need_glab = opts.stages.push && !opts.nowait;
     if !ui.dry_run {
@@ -788,7 +823,8 @@ pub fn update(
     // Only the push and tag stages need the packaging remote; a fresh
     // `clone` has just upstream's, and its import/source stages must
     // still run.
-    let upstream_remote = upstream_git.as_ref().map(|u| u.remote.as_str());
+    let upstream_remote = upstream_git.as_ref().map(|u| u.remote.clone());
+    let upstream_remote = upstream_remote.as_deref();
     // An NMU's tag stage only tags (see tag_stage), so needs none. The
     // entry the import is about to write can change that, so this is
     // a first guess from the branch, settled after the import; the
@@ -812,8 +848,30 @@ pub fn update(
         git::ensure_glab_auth(repo, &host)?;
     }
 
-    // An NMU's tag stage pushes nothing, so has nothing to check.
-    if !nmu_tag {
+    // Before any work: an import on a branch that is behind could redo
+    // a release its remote has. Only a run that makes the source
+    // package may move the branch: uploading one made earlier, the tag
+    // would land on commits it was not built from.
+    let tags = opts.stages.tag && !nmu_tag;
+    let mut fetched = None;
+    if opts.stages.import || (tags && opts.stages.source) {
+        // Not a `pushRemote` such as a fork, which `remote` can be.
+        let packaging = packaging_remote(repo, &branch, opts.remote.as_deref(), upstream_remote)?
+            .or_else(|| Some(remote.clone()).filter(|r| !r.is_empty()));
+        let before = git::rev_parse(repo, &branch);
+        let how = CatchUp {
+            assume_yes: opts.assume_yes,
+            must_fetch: tags && packaging.as_ref() == Some(&remote),
+        };
+        fetched = catch_up(ui, repo, &branch, packaging.as_deref(), how)?;
+        // The commits brought in can change gbp.conf.
+        if git::rev_parse(repo, &branch) != before {
+            upstream_git = upstream::detect(repo, opts.upstream_remote.as_deref())?;
+        }
+    }
+    // The remote the release is pushed to, unless that was it. An NMU's
+    // tag stage pushes nothing, so has nothing to check.
+    if tags && fetched.as_ref() != Some(&remote) {
         check_before_tagged_run(ui, repo, &remote, &branch, opts.stages, opts.stages.import)?;
     }
     if opts.stages.import {
@@ -826,6 +884,7 @@ pub fn update(
             repo,
             &branch,
             remote,
+            fetched.as_deref(),
             upstream_git.as_ref(),
             opts.upstream_version.as_deref(),
             &opts.urgency,
@@ -993,13 +1052,14 @@ fn suggest_upstreaming(repo: &Path, branch: &str, upstream_git: Option<&Upstream
 ///
 /// The new upstream goes on top of the last import, so what that
 /// import left out (see [`restore_upstream`]) is offered first, looked
-/// for on `remote`.
+/// for on `remote`. `fetched` is the remote this run has fetched.
 #[allow(clippy::too_many_arguments)]
 fn import_stage(
     ui: &Ui,
     repo: &Path,
     branch: &str,
     remote: Option<&str>,
+    fetched: Option<&str>,
     upstream_git: Option<&UpstreamGit>,
     upstream_version: Option<&str>,
     urgency: &str,
@@ -1013,8 +1073,9 @@ fn import_stage(
     }
     // Before the restore too, whose import of the last tarball is
     // linked to upstream's tag the same way.
-    fetch_upstream_vcs_tags(ui, repo, branch, remote)?;
-    restore_upstream(ui, repo, branch, remote, RestoreFor::Update { assume_yes })?;
+    fetch_upstream_vcs_tags(ui, repo, branch, remote, fetched)?;
+    let purpose = RestoreFor::Update { assume_yes };
+    restore_upstream(ui, repo, branch, remote, fetched, purpose)?;
     ui.step(&format!("Import the new upstream release onto {branch}"));
     if import_orig(ui, repo)? == Import::Earlier {
         return Ok(());
@@ -1030,13 +1091,15 @@ fn import_stage(
 /// tag's name depends on the version uscan finds, which only the
 /// import learns. The packaging remote is `packaging` when a stage
 /// resolved it, else the one `branch` tracks. With no other remote,
-/// fetch the packaging remote's tags, with a note naming the remote to
-/// add if the import then can't find the tag.
+/// fetch the packaging remote's tags unless this run has (`fetched`),
+/// with a note naming the remote to add if the import then can't find
+/// the tag.
 fn fetch_upstream_vcs_tags(
     ui: &Ui,
     repo: &Path,
     branch: &str,
     packaging: Option<&str>,
+    fetched: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = gbpconf::read(repo, "import-orig");
     let Some(format) = cfg.upstream_vcs_tag_format() else {
@@ -1062,7 +1125,9 @@ fn fetch_upstream_vcs_tags(
              upstream's repository; if the import can't find the tag, add it \
              (git remote add upstream <url>) and rerun"
         );
-        if let Some(packaging) = packaging {
+        if let Some(packaging) = packaging
+            && fetched != Some(packaging)
+        {
             ui.step(&format!(
                 "Fetch {packaging}'s tags, which may hold the one upstream-vcs-tag links the \
                  import to"
@@ -1682,12 +1747,14 @@ enum RestoreFor {
 /// upstream's git takes its tags from upstream and is left alone.
 ///
 /// From `update` (`purpose`), before the next upstream is imported on
-/// top, it asks first (see [`RestoreFor`]).
+/// top, it asks first (see [`RestoreFor`]). `fetched` is the remote
+/// this run has fetched, which is not fetched again.
 fn restore_upstream(
     ui: &Ui,
     repo: &Path,
     branch: &str,
     remote: Option<&str>,
+    fetched: Option<&str>,
     purpose: RestoreFor,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (package, version) = top_package_version(repo)?;
@@ -1730,10 +1797,12 @@ fn restore_upstream(
         })?),
     };
     if let Some(remote) = &remote {
-        ui.step(&format!(
-            "Fetch {remote}, so only what it lacks too is restored"
-        ));
-        ui.run_required(&plan::git_fetch_tags_argv(remote), repo)?;
+        if fetched != Some(remote.as_str()) {
+            ui.step(&format!(
+                "Fetch {remote}, so only what it lacks too is restored"
+            ));
+            ui.run_required(&plan::git_fetch_tags_argv(remote), repo)?;
+        }
         bring_in_release_branches(ui, repo, remote, branch, &cfg, &version)?;
         if complete() {
             return Ok(());
@@ -1821,7 +1890,7 @@ fn restore_upstream(
         }
         // update's import stage fetched upstream's tags already.
         if purpose == RestoreFor::Fixup {
-            fetch_upstream_vcs_tags(ui, repo, branch, remote.as_deref())?;
+            fetch_upstream_vcs_tags(ui, repo, branch, remote.as_deref(), remote.as_deref())?;
         }
         ui.step(&format!(
             "No merge on {branch} names {tag}: import the tarball onto {upstream}, \
@@ -3233,6 +3302,101 @@ fn check_remote_not_ahead(
          first, then rerun"
     )
     .into())
+}
+
+/// How [`catch_up`] goes about it.
+#[derive(Debug, Clone, Copy, Default)]
+struct CatchUp {
+    /// Fast-forward without asking.
+    assume_yes: bool,
+    /// Whether a failed fetch stops the run: one that ends in a push to
+    /// the remote can't do without it.
+    must_fetch: bool,
+}
+
+/// Before work on the Debian branch: fetch `remote`, and offer to
+/// fast-forward `branch` when the remote's has commits it lacks. Work on
+/// a branch that is behind goes by an old changelog, and its commits
+/// make the two diverge.
+///
+/// Declined, or without a terminal to ask at, the run stops, as it does
+/// when the two have diverged already. Returns the remote when it was
+/// fetched, so later steps need not fetch it again.
+fn catch_up(
+    ui: &Ui,
+    repo: &Path,
+    branch: &str,
+    remote: Option<&str>,
+    how: CatchUp,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let Some(remote) = remote else {
+        eprintln!(
+            "note: no packaging remote to compare {branch} with, so whether it is \
+             behind is not checked (--remote names one)"
+        );
+        return Ok(None);
+    };
+    ui.step(&format!(
+        "Fetch {remote}, to check it has no commits {branch} lacks before work starts"
+    ));
+    let fetch = plan::git_fetch_tags_argv(remote);
+    let fetched = if how.must_fetch {
+        ui.run_required(&fetch, repo)?;
+        true
+    } else {
+        ui.run(&fetch, repo)?
+    };
+    if !fetched {
+        eprintln!(
+            "warning: could not fetch {remote}; going on with what was fetched from it \
+             before, so {branch} may be behind"
+        );
+    }
+    let fetched = fetched.then(|| remote.to_string());
+    let theirs = format!("{remote}/{branch}");
+    let ours = format!("refs/heads/{branch}");
+    if git::rev_parse(repo, &ours).is_none()
+        || !git::remote_branch_exists(repo, remote, branch)
+        || git::is_ancestor(repo, &theirs, &ours)
+    {
+        return Ok(fetched);
+    }
+    if !git::is_ancestor(repo, &ours, &theirs) {
+        return Err(format!(
+            "{branch} and {theirs} have diverged; merge or rebase onto {theirs} first, \
+             then rerun"
+        )
+        .into());
+    }
+    let count = git::commits_ahead(repo, &ours, &theirs, None).unwrap_or_default();
+    let commits = if count == 1 { "commit" } else { "commits" };
+    let behind = format!("{branch} is {count} {commits} behind {theirs}");
+    // Fetching into the branch that is checked out is refused.
+    let forward = match git::current_branch(repo)? == branch {
+        true => plan::git_merge_ff_only_argv(remote, branch),
+        false => plan::git_fetch_fast_forward_argv(remote, branch),
+    };
+    if !ui.dry_run && !how.assume_yes {
+        let stop = || {
+            format!(
+                "{behind}; fast-forward it first ({}), then rerun",
+                forward.join(" ")
+            )
+        };
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin())
+            || !ui.confirm(&format!("{behind}. Fast-forward it?"))
+        {
+            return Err(stop().into());
+        }
+    }
+    ui.step(&format!(
+        "Fast-forward {branch}, {count} {commits} behind {theirs}"
+    ));
+    ui.run_required(&forward, repo)?;
+    if ui.dry_run {
+        eprintln!("note: the steps below are for {branch} as it is, before that");
+    }
+    Ok(fetched)
 }
 
 /// Make sure the Debusine personal repository, and the `publish-to-`

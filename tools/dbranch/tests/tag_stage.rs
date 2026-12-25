@@ -636,7 +636,15 @@ fn a_remote_ahead_stops_an_upload_before_anything_is_uploaded() {
     push_on_top(&dir);
     let (ok, out, calls) = update(
         &dir,
-        &["--stage", "upload,tag", "--upload-target", "ftp-master"],
+        // The branch is not caught up, --yes or not: the source package
+        // was built from the commit it is on.
+        &[
+            "--stage",
+            "upload,tag",
+            "--yes",
+            "--upload-target",
+            "ftp-master",
+        ],
     );
     assert!(!ok, "{out}");
     assert!(

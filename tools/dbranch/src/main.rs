@@ -315,7 +315,8 @@ Writes nothing.")]
 
     /// Fix up existing branch(es): gbp.conf, salsa-ci.yml, and on the
     /// Debian branch the upstream tag, branch and pristine-tar entry
-    /// the current version's import left out.
+    /// the current version's import left out, after offering to catch up
+    /// with its remote.
     Fixup {
         /// Branch(es) to fix up (default: the current branch).
         #[arg(value_name = "BRANCH")]
