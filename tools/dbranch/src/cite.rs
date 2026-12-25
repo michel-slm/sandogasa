@@ -384,6 +384,7 @@ const TABLE: &[(&str, &[Citation])] = &[
     ("no-program-test", &[DEP8, DEVREF_TESTING]),
     ("on-patch-queue-branch", &[GBP_PQ]),
     ("patch-does-not-apply", &[DPKG_SOURCE_QUILT, DEVREF_PATCHES]),
+    ("patch-has-fuzz", &[DPKG_SOURCE_QUILT]),
     (
         "patch-header-not-dep3",
         &[

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### dbranch check reports patches that apply only with fuzz
+
+`dbranch check` passed a patch whose context lines no longer quite match
+the source, since patch(1) applies it "with fuzz". `dpkg-source` refuses
+such a patch, so the source package then failed to build with "the patch
+has fuzz which is not allowed".
+
+In a `3.0 (quilt)` package, that is now a blocker, `patch-has-fuzz`,
+with the `quilt` commands that refresh the patch.
+
 ### dbranch check tries patches on top of each other
 
 `dbranch check` reported a patch written against an earlier one's result

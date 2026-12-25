@@ -306,6 +306,9 @@ pub fn gbp_branch_findings(conf: &str, existing: &BTreeSet<String>) -> Vec<Findi
 pub enum PatchState {
     /// It applies cleanly.
     Applies,
+    /// It applies only where patch(1) may ignore some of its context,
+    /// with what patch(1) said.
+    Fuzzy(String),
     /// It is already in the source: the tree has patches applied, as
     /// gbp's layout leaves them.
     AlreadyApplied,
@@ -341,20 +344,22 @@ pub fn patch_findings(
                     Severity::Blocker,
                     format!("debian/patches/{patch} no longer applies ({why})"),
                 )
-                .with_command(match after.is_empty() {
-                    true => format!("patch -p1 --dry-run -f -i debian/patches/{patch}"),
-                    // patch(1) tries each patch on the files as they
-                    // are; git apply adds them up.
-                    false => format!(
-                        "cat {} | git apply --check",
-                        after
-                            .iter()
-                            .chain([patch])
-                            .map(|p| format!("debian/patches/{p}"))
-                            .collect::<Vec<_>>()
-                            .join(" ")
+                .with_command(patch_command(patch, after)),
+            ),
+            PatchState::Fuzzy(how) => Some(
+                Finding::new(
+                    "patch-has-fuzz",
+                    Severity::Blocker,
+                    format!(
+                        "debian/patches/{patch} applies only with fuzz ({how}), \
+                         which dpkg-source refuses, so the source package does \
+                         not build. These commands update the patch:"
                     ),
-                }),
+                )
+                .with_command(format!(
+                    "QUILT_PATCHES=debian/patches quilt push {patch} && \
+                     quilt refresh && quilt pop -a"
+                )),
             ),
             _ => None,
         })
@@ -401,6 +406,23 @@ pub fn patch_findings(
         );
     }
     found
+}
+
+/// A command that shows `patch` failing to apply on top of `after`,
+/// and changes nothing.
+fn patch_command(patch: &str, after: &[String]) -> String {
+    if after.is_empty() {
+        return format!("patch -p1 --dry-run -f -i debian/patches/{patch}");
+    }
+    // patch(1) tries each patch on the files as they are; git apply
+    // adds them up.
+    let files: Vec<String> = after
+        .iter()
+        .map(String::as_str)
+        .chain([patch])
+        .map(|p| format!("debian/patches/{p}"))
+        .collect();
+    format!("cat {} | git apply --check", files.join(" "))
 }
 
 /// Where a patch's DEP-3 header stops and its diff begins.
@@ -1330,7 +1352,7 @@ pub fn run(opts: &CheckOptions, ui: &crate::ui::Ui) -> Result<Vec<Finding>, Stri
     if series_path.is_file() {
         let series = read(&series_path)?;
         findings.extend(patch_findings(
-            &patch_states(&series, ui, &opts.repo)?,
+            &patch_states(&series, refuses_fuzz(&debian), ui, &opts.repo)?,
             quilt_records_applied(&opts.repo),
             on_patch_queue,
         ));
@@ -1604,6 +1626,13 @@ fn quilt_records_applied(repo: &std::path::Path) -> bool {
         .is_ok_and(|text| text.lines().any(|l| !l.trim().is_empty()))
 }
 
+/// Whether the source format has `dpkg-source` apply the patches,
+/// which it does without fuzz.
+fn refuses_fuzz(debian: &std::path::Path) -> bool {
+    std::fs::read_to_string(debian.join("source/format"))
+        .is_ok_and(|format| format.trim() == "3.0 (quilt)")
+}
+
 /// Whether `debian/patches/series` lists a patch.
 pub(crate) fn has_patches(debian: &std::path::Path) -> bool {
     std::fs::read_to_string(debian.join("patches/series")).is_ok_and(|series| {
@@ -1718,8 +1747,11 @@ fn patch_files(dir: &std::path::Path) -> BTreeSet<String> {
 /// stale one does -- `1 out of 1 hunk FAILED` either way -- and
 /// reporting that as broken is crying wolf at every gbp tree, which
 /// have their patches applied and no `.pc` directory to notice it by.
+///
+/// With `exact`, a patch that applies only with fuzz is told apart.
 fn patch_states(
     series: &str,
+    exact: bool,
     ui: &crate::ui::Ui,
     repo: &std::path::Path,
 ) -> Result<Vec<(String, PatchState)>, String> {
@@ -1731,7 +1763,7 @@ fn patch_states(
         .map(|name| SeriesPatch::read(repo, name))
         .collect();
     let tree = copy_patched_files(&patches, repo)?;
-    let first = apply_series(&patches, &[], ui, tree.path());
+    let first = apply_series(&patches, &[], exact, ui, tree.path());
     if first.iter().all(|state| *state == PatchState::Applies) {
         return Ok(named(&patches, first));
     }
@@ -1746,12 +1778,12 @@ fn patch_states(
         // One that also applies forwards has to match exactly to
         // count as being in the source.
         let how: &[&str] = match first[at] {
-            PatchState::Applies => &["-R", "-F0"],
+            PatchState::Applies | PatchState::Fuzzy(_) => &["-R", "-F0"],
             _ => &["-R"],
         };
         in_tree[at] = patch.try_on(how, shares_a_file(&patches, at), ui, tree.path()) == Ok(());
     }
-    let states = apply_series(&patches, &in_tree, ui, tree.path());
+    let states = apply_series(&patches, &in_tree, exact, ui, tree.path());
     Ok(named(&patches, states))
 }
 
@@ -1808,6 +1840,27 @@ impl SeriesPatch {
                 .all(|(from, to)| tree.join(to).exists() && !tree.join(from).exists())
     }
 
+    /// Run patch(1) in `tree` with `options`, returning its exit code
+    /// and what it said.
+    fn run(
+        &self,
+        options: &[&str],
+        ui: &crate::ui::Ui,
+        tree: &std::path::Path,
+    ) -> Result<(i32, String), String> {
+        let argv: Vec<String> = ["patch", "-p1"]
+            .iter()
+            .chain(options)
+            // Named rather than only run there, so that the command as
+            // printed never touches the package.
+            .chain(&["-d", &tree.display().to_string(), "-f", "-i"])
+            .map(|s| s.to_string())
+            .chain([self.path.display().to_string()])
+            .collect();
+        // patch(1) missing is not the package's fault.
+        run_harmless(ui, &argv, tree).map_err(|e| format!("could not run patch: {e}"))
+    }
+
     /// Whether the patch applies in `tree`, with `how` added to
     /// patch(1)'s options, or what it said. With `keep`, one that does
     /// is left applied.
@@ -1818,31 +1871,24 @@ impl SeriesPatch {
         ui: &crate::ui::Ui,
         tree: &std::path::Path,
     ) -> Result<(), String> {
-        let run = |dry_run: &[&str]| {
-            let argv: Vec<String> = ["patch", "-p1"]
-                .iter()
-                .chain(dry_run)
-                // Named rather than only run there, so that the
-                // command as printed never touches the package.
-                .chain(&["-d", &tree.display().to_string()])
-                .chain(&["-f", "-s"])
-                .chain(how)
-                .chain(&["-i"])
-                .map(|s| s.to_string())
-                .chain([self.path.display().to_string()])
-                .collect();
-            match run_harmless(ui, &argv, tree) {
-                Ok((0, out)) if out.trim().is_empty() => Ok(()),
-                Ok((_, out)) => Err(first_line(out.trim()).to_string()),
-                // patch(1) missing is not the package's fault.
-                Err(e) => Err(format!("could not run patch: {e}")),
-            }
+        let run = |options: &[&str]| match self.run(&[options, how].concat(), ui, tree)? {
+            (0, out) if out.trim().is_empty() => Ok(()),
+            (_, out) => Err(first_line(out.trim()).to_string()),
         };
-        run(&["--dry-run"])?;
+        run(&["--dry-run", "-s"])?;
         match keep {
-            true => run(&[]),
+            true => run(&["-s"]),
             false => Ok(()),
         }
+    }
+
+    /// What patch(1) says about the fuzz it needs to apply this patch
+    /// in `tree`, where it does not apply exactly.
+    fn fuzz(&self, ui: &crate::ui::Ui, tree: &std::path::Path) -> Option<String> {
+        // Not with -s, which leaves the fuzz out.
+        let (code, out) = self.run(&["--dry-run"], ui, tree).ok()?;
+        let line = out.lines().find(|line| line.contains(" with fuzz "))?;
+        (code == 0).then(|| line.trim().trim_end_matches('.').to_string())
     }
 }
 
@@ -1852,6 +1898,7 @@ impl SeriesPatch {
 fn apply_series(
     patches: &[SeriesPatch],
     in_tree: &[bool],
+    exact: bool,
     ui: &crate::ui::Ui,
     tree: &std::path::Path,
 ) -> Vec<PatchState> {
@@ -1859,11 +1906,19 @@ fn apply_series(
     for (at, patch) in patches.iter().enumerate() {
         let shared = shares_a_file(patches, at);
         let was_in_tree = in_tree.get(at).copied().unwrap_or(false);
+        // Asked before the patch goes on, and only when it has to be.
+        let fuzz = match exact && !was_in_tree {
+            true => match patch.try_on(&["-F0"], false, ui, tree) {
+                Ok(()) => None,
+                Err(_) => patch.fuzz(ui, tree),
+            },
+            false => None,
+        };
         let state = match was_in_tree && !shared {
             true => PatchState::AlreadyApplied,
             false => match patch.try_on(&[], shared, ui, tree) {
                 _ if was_in_tree => PatchState::AlreadyApplied,
-                Ok(()) => PatchState::Applies,
+                Ok(()) => fuzz.map_or(PatchState::Applies, PatchState::Fuzzy),
                 Err(why) => PatchState::Broken {
                     why,
                     after: applied_before(patches, &states, at),
@@ -1881,7 +1936,8 @@ fn applied_before(patches: &[SeriesPatch], states: &[PatchState], at: usize) -> 
     let mut files = patches[at].files.clone();
     let mut names = Vec::new();
     for (patch, state) in patches[..at].iter().zip(states).rev() {
-        if *state == PatchState::Applies && !patch.files.is_disjoint(&files) {
+        let applied = matches!(state, PatchState::Applies | PatchState::Fuzzy(_));
+        if applied && !patch.files.is_disjoint(&files) {
             files.extend(patch.files.iter().cloned());
             names.push(patch.name.clone());
         }
@@ -2584,7 +2640,7 @@ mod tests {
             quiet: true,
         };
         let series = "# a comment\none.diff\n\ntwo.diff -p1\nother.diff\n";
-        let states = patch_states(series, &ui, p).unwrap();
+        let states = patch_states(series, true, &ui, p).unwrap();
         assert_eq!(
             std::fs::read_to_string(p.join("a.txt")).unwrap(),
             a,
@@ -2626,6 +2682,58 @@ mod tests {
         assert_eq!(states[2], PatchState::Applies);
     }
 
+    /// dpkg-source stops at a patch whose context has drifted, which
+    /// patch(1) applies all the same.
+    #[test]
+    fn a_patch_that_needs_fuzz_is_told_from_one_that_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("debian/patches")).unwrap();
+        std::fs::write(p.join("a.txt"), "1\n2\n3\nold\n5\n6\n7\n").unwrap();
+        for (name, first, old, new) in [("fuzzy", "x", "old", "new"), ("next", "1", "new", "last")]
+        {
+            std::fs::write(
+                p.join("debian/patches").join(name),
+                format!(
+                    "--- a/a.txt\n+++ b/a.txt\n@@ -1,7 +1,7 @@\n {first}\n 2\n 3\n\
+                     -{old}\n+{new}\n 5\n 6\n 7\n"
+                ),
+            )
+            .unwrap();
+        }
+        let ui = crate::ui::Ui {
+            explain: false,
+            dry_run: false,
+            quiet: true,
+        };
+        let states = |exact: bool| patch_states("fuzzy\nnext\n", exact, &ui, p).unwrap();
+        let found = states(true);
+        assert!(
+            matches!(&found[0].1, PatchState::Fuzzy(how) if how.ends_with("with fuzz 1")),
+            "{found:?}"
+        );
+        assert_eq!(found[1].1, PatchState::Applies, "on top of the fuzzy one");
+        assert!(states(false).iter().all(|(_, s)| *s == PatchState::Applies));
+
+        let findings = patch_findings(&found, false, false);
+        assert_eq!(names(&findings), ["patch-has-fuzz"]);
+        assert_eq!(findings[0].severity, Severity::Blocker);
+        assert_eq!(
+            findings[0].command.as_deref(),
+            Some(
+                "QUILT_PATCHES=debian/patches quilt push fuzzy && quilt refresh \
+                 && quilt pop -a"
+            )
+        );
+
+        // Only a format whose patches dpkg-source applies.
+        let debian = p.join("debian");
+        assert!(!refuses_fuzz(&debian));
+        std::fs::create_dir(debian.join("source")).unwrap();
+        std::fs::write(debian.join("source/format"), "3.0 (quilt)\n").unwrap();
+        assert!(refuses_fuzz(&debian));
+    }
+
     /// patch(1) accepts a patch that only renames a file or changes
     /// its mode whichever way round, so neither says it is applied.
     #[test]
@@ -2658,7 +2766,7 @@ mod tests {
                 dry_run: false,
                 quiet: true,
             };
-            let states = patch_states(series, &ui, p).unwrap();
+            let states = patch_states(series, true, &ui, p).unwrap();
             states.into_iter().map(|(_, state)| state).collect()
         };
         use PatchState::{AlreadyApplied, Applies};
