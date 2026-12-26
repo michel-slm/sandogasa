@@ -232,3 +232,99 @@ fn copyright_holders_are_checked_when_dfsg_author_check_is_installed() {
     assert!(err.contains("note: copyright holders not checked"), "{err}");
     assert!(out.contains("upstream/latest"), "{out}");
 }
+
+/// Policy's upgrading checklist and the manual it is part of, laid out
+/// as the debian-policy package installs them. Returns the checklist.
+fn policy(dir: &Path) -> PathBuf {
+    let sources = dir.join("policy.html/_sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(sources.join(name), text).unwrap();
+    write(
+        "index.rst.txt",
+        ".. toctree::\n   :numbered:\n\n   ch-files\n",
+    );
+    write(
+        "ch-files.rst.txt",
+        "Files\n=====\n\n.. _s1.1:\n\nBinaries\n--------\n",
+    );
+    write(
+        "upgrading-checklist.rst.txt",
+        "Version 4.7.3\n-------------\n\nReleased.\n\n5.6.6\n    The ``Priority`` field.\n\n\
+         Version 4.7.1\n-------------\n\nReleased.\n\n1.1\n    Something about binaries.\n",
+    );
+    std::fs::write(dir.join("policy.html/upgrading-checklist.html"), "").unwrap();
+    sources.join("upgrading-checklist.rst.txt")
+}
+
+#[test]
+fn the_policy_changes_since_standards_version_are_listed() {
+    let repo = repo();
+    let p = &repo.path().join("damo");
+    let bin = stubs(0);
+    let checklist = policy(repo.path()).display().to_string();
+    let control = |standards: &str| {
+        let text = format!(
+            "Source: damo\nPriority: optional\nStandards-Version: {standards}\n\n\
+             Package: damo\nArchitecture: all\n"
+        );
+        std::fs::write(p.join("debian/control"), text).unwrap();
+    };
+    control("4.7.0");
+    let args = ["--policy-checklist", &checklist];
+    let (ok, out, err) = check(p, bin.path(), &args);
+    assert!(ok, "an old Standards-Version is only a note: {out}{err}");
+    let base = format!("file://{}", repo.path().join("policy.html").display());
+    assert!(
+        out.contains(&format!(
+            "    - 4.7.3, 5.6.6: The Priority field.\n      \
+             checked, needs a fix: the source stanza of debian/control has Priority:\n      \
+             optional, the default; remove it (lintian:\n      \
+             redundant-priority-optional-field)\n      \
+             {base}/upgrading-checklist.html#version-4-7-3\n    \
+             - 4.7.1, 1.1: Something about binaries.\n      \
+             {base}/ch-files.html#s1-1\n"
+        )),
+        "{out}"
+    );
+    assert!(out.contains("see: Debian Policy 4.1"), "{out}");
+
+    let (_, out, _) = check(p, bin.path(), &[&args[..], &["--json"]].concat());
+    let findings: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let behind = findings
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == "standards-version-behind")
+        .unwrap();
+    assert_eq!(
+        behind["policy_changes"][0]["checked"]["result"],
+        "needs-fix"
+    );
+    assert_eq!(behind["policy_changes"][1]["version"], "4.7.1");
+
+    control("4.7.3");
+    let (_, out, _) = check(p, bin.path(), &args);
+    assert!(!out.contains("is behind Debian Policy"), "{out}");
+}
+
+#[test]
+fn a_named_checklist_that_is_not_there_is_an_error() {
+    let repo = repo();
+    let p = &repo.path().join("damo");
+    std::fs::write(
+        p.join("debian/control"),
+        "Source: damo\nStandards-Version: 4.7.0\n",
+    )
+    .unwrap();
+    let bin = stubs(0);
+    // `patch` leaves a mark when it runs: the path is checked first.
+    let mark = repo.path().join("checked");
+    sandogasa_config::test_support::install_stand_in(
+        &bin.path().join("patch"),
+        &format!("#!/bin/sh\necho > {}\n", mark.display()),
+    );
+    let (ok, _, err) = check(p, bin.path(), &["--policy-checklist", "nope.rst"]);
+    assert!(!ok);
+    assert!(!mark.exists());
+    assert!(err.contains("--policy-checklist: nope.rst"), "{err}");
+}

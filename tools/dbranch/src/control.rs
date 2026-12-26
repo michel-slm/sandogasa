@@ -60,6 +60,18 @@ pub fn set_source_field(control: &str, field: &str, value: &str) -> Option<Strin
     Some(text)
 }
 
+/// The value of `field` in the first (source) stanza, without its
+/// continuation lines. Field names are compared ignoring case, as dpkg
+/// does.
+pub fn source_field(control: &str, field: &str) -> Option<String> {
+    let end = source_stanza_end(control)?;
+    control
+        .lines()
+        .take(end)
+        .filter(|line| field_name(line).is_some_and(|name| name.eq_ignore_ascii_case(field)))
+        .find_map(|line| Some(line.split_once(':')?.1.trim().to_string()))
+}
+
 /// The field a line names, if it names one. A continuation line and a
 /// comment name nothing.
 fn field_name(line: &str) -> Option<&str> {

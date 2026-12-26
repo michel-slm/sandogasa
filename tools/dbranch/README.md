@@ -282,6 +282,20 @@ Nothing is changed, here or on the remote. It needs `rmadison`
 look-up fails, the findings so far are printed and the exit status is
 non-zero.
 
+When `Standards-Version` is older than Debian Policy, `check` lists what
+changed since, which Policy asks to be reviewed before the field is
+updated: each change's version, section and text from Policy's upgrading
+checklist, with a link to the section. Two are checked for you: a
+`Priority` field in the source stanza that repeats the default and, with
+`--deb`, files installed under `/bin`, `/lib*` or `/sbin`. For a
+`Standards-Version` from before the current major version, only the
+changes since that version's `.0.0` are listed. `dbranch` never updates
+the field. The checklist is read from the installed `debian-policy`
+package, whose HTML the links open; without it, a note says so.
+`--policy-checklist <file>` reads another copy, such as
+`policy/upgrading-checklist.rst` in a clone of Policy. To always use it,
+set it in the `[defaults]` table (see "System-wide configuration").
+
 Every finding carries a command that shows the same thing, so a report
 can be checked rather than believed, and a `see:` line naming where its
 rule comes from: a Debian Policy or Developer's Reference section, a

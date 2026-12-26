@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### dbranch check lists the Policy changes to review
+
+When a package's `Standards-Version` was older than Debian Policy,
+`dbranch check` said nothing. Lintian reports an old one, but not what
+changed since, which Policy asks to be reviewed before the field is
+updated.
+
+`dbranch check` now lists those changes, each with its section, its text
+and a link, from the upgrading checklist in the installed
+`debian-policy` package, or a copy named with `--policy-checklist`. It
+checks two of them itself: a redundant source `Priority` field, and
+files installed under `/bin`, `/lib*` or `/sbin` (Resolves #138).
+
+With `--deb`, the checks also read a file name with a space in it, and a
+hard link's, correctly from the package's listing; they took the last
+word of the line for the path.
+
 ### dbranch update suggests a patch last for a copyright mismatch
 
 When `debian/copyright` disagreed with the source, the `copyright` stage

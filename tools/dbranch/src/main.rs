@@ -105,6 +105,11 @@ Writes nothing. Exits non-zero when something would block a sponsor.")]
         #[arg(long, conflicts_with = "dry_run")]
         json: bool,
 
+        /// Policy's upgrading-checklist.rst (default: the installed
+        /// debian-policy's).
+        #[arg(long, value_name = "FILE")]
+        policy_checklist: Option<PathBuf>,
+
         /// Run in this package working directory.
         #[arg(short = 'C', long, default_value = ".", value_name = "DIR")]
         repo: PathBuf,
@@ -789,6 +794,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             repo,
             deb,
             json,
+            policy_checklist,
             dry_run,
             explain,
         } => {
@@ -806,6 +812,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 repo,
                 debs: absolute_debs(deb),
                 json,
+                policy_checklist,
             };
             let findings = dbranch::check::run(&opts, &ui)?;
             match dbranch::check::has_blocker(&findings) {

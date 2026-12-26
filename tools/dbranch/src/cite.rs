@@ -183,6 +183,13 @@ pub const DEVREF_NMU: Citation = cite(Source::DevRef {
     label: "nmu-guidelines",
 });
 
+const POLICY_STANDARDS: Citation = cite(Source::Policy {
+    section: "4.1",
+    title: "Standards conformance",
+    doc: "ch-source",
+    label: "s-standardsversion",
+});
+
 const POLICY_COPYRIGHT: Citation = cite(Source::Policy {
     section: "12.5",
     title: "Copyright information",
@@ -478,6 +485,7 @@ const TABLE: &[(&str, &[Citation])] = &[
                   first sign the file around it was not updated either",
         })],
     ),
+    ("standards-version-behind", &[POLICY_STANDARDS]),
     (
         "unscoped-lintian-override",
         // The manual ships with lintian, and there is no public copy
@@ -516,6 +524,7 @@ mod tests {
             include_str!("archivecheck.rs"),
             include_str!("check.rs"),
             include_str!("copyright.rs"),
+            include_str!("policychecklist.rs"),
         ];
         let code: String = sources
             .iter()

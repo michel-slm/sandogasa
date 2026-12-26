@@ -47,7 +47,7 @@ Run in this package working directory
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
 .SS dbranch check
-\fBdbranch check\fR [\fB\-\-archive\fR] [\fB\-\-deb\fR] [\fB\-\-dry\-run\fR] [\fB\-\-explain\fR] [\fB\-\-json\fR] [\fB\-C\fR|\fB\-\-repo\fR] [\fB\-h\fR|\fB\-\-help\fR]
+\fBdbranch check\fR [\fB\-\-archive\fR] [\fB\-\-deb\fR] [\fB\-\-dry\-run\fR] [\fB\-\-explain\fR] [\fB\-\-json\fR] [\fB\-\-policy\-checklist\fR] [\fB\-C\fR|\fB\-\-repo\fR] [\fB\-h\fR|\fB\-\-help\fR]
 .PP
 Check packaging files instead of trusting them. debian/ is often
 adopted rather than written \-\- from upstream, from an older release,
@@ -78,6 +78,9 @@ Run, but narrate each step + command first (follow along)
 .TP
 \fB\-\-json\fR
 Print findings as JSON
+.TP
+\fB\-\-policy\-checklist\fR \fI<FILE>\fR
+Policy\*(Aqs upgrading\-checklist.rst (default: the installed debian\-policy\*(Aqs)
 .TP
 \fB\-C\fR, \fB\-\-repo\fR \fI<DIR>\fR [default: .]
 Run in this package working directory

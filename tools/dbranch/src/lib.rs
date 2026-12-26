@@ -25,6 +25,7 @@ mod lookup;
 pub mod newqueue;
 pub mod nmu;
 pub mod plan;
+pub mod policychecklist;
 pub mod rebuild;
 pub mod rstdoc;
 pub mod salsaci;

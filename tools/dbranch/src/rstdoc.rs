@@ -151,15 +151,21 @@ pub fn chapter_sections(first: usize, doc: &str, text: &str) -> Vec<Section> {
     found
 }
 
-/// Every numbered section of the manual whose sources are in `root`.
+/// Every numbered section of the manual whose sources are in `root`:
+/// a clone, or the `_sources` directory Sphinx installs beside the
+/// HTML, where each file name also ends in `.txt`.
 pub fn sections(root: &Path) -> Result<Vec<Section>, String> {
-    let index_path = root.join("index.rst");
+    let ext = match root.join("index.rst.txt").is_file() {
+        true => "rst.txt",
+        false => "rst",
+    };
+    let index_path = root.join(format!("index.{ext}"));
     let index = std::fs::read_to_string(&index_path)
         .map_err(|e| format!("{}: {e}", index_path.display()))?;
     let mut found = Vec::new();
     let mut next_chapter = 1;
     for doc in chapters(&index) {
-        let path = root.join(format!("{doc}.rst"));
+        let path = root.join(format!("{doc}.{ext}"));
         let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let these = chapter_sections(next_chapter, &doc, &text);
@@ -359,6 +365,19 @@ Sub
         assert_eq!(found[1].number, "2");
         assert_eq!(found[2].number, "3");
         assert_eq!(found[2].doc, "ch-source");
+    }
+
+    #[test]
+    fn installed_sources_are_read_by_their_txt_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("index", INDEX),
+            ("ch-scope", "Scope\n=====\n"),
+            ("ch-source", SOURCE),
+        ] {
+            std::fs::write(dir.path().join(format!("{name}.rst.txt")), text).unwrap();
+        }
+        assert_eq!(sections(dir.path()).unwrap()[1].doc, "ch-source");
     }
 
     #[test]

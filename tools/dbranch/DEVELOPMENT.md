@@ -1551,6 +1551,30 @@ them before they were looked up.
   needs a `.deb` to compare the changelog against, and why the
   "could not establish" note is suppressed once there is one.
 
+## The Policy checklist is read, never embedded
+
+`check` lists the Policy changes since a package's `Standards-Version`
+from Policy's own upgrading checklist (`policychecklist.rs`).
+
+- **It comes from the installed `debian-policy`, or a file named with
+  `--policy-checklist`.** A copy in `dbranch` would go stale against
+  Policy. The flag can be set in the `[defaults]` table, so there is no
+  setting or prompt of its own.
+- **`Standards-Version` is never updated**, as Policy 4.1 makes that a
+  statement that the changes were reviewed.
+- **The changes `dbranch` checks itself are reported in the list, not as
+  findings.** Lintian has a tag for both
+  (`redundant-priority-optional-field` and `aliased-location`, lintian in
+  Debian testing on 2026-12-26). The checks are keyed by Policy version
+  and section, plus a phrase where a version lists a section twice.
+- **Only the current major version's changes are listed**: after a major
+  release, the earlier ones are better reviewed as a whole.
+- **Section numbers are matched against today's manual** to make the
+  links, through `rstdoc`. The checklist says its numbers still hold for
+  the releases listed here.
+- **An anchor is the label as Sphinx rewrites it**: `s-f-Priority` is
+  `#s-f-priority`, and `s12.1` is `#s12-1`.
+
 ## A check is only as good as the command it hands back
 
 `check` reports findings, and every finding carries the command that

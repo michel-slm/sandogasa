@@ -84,6 +84,10 @@ pub struct Finding {
     /// per line under it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<String>,
+    /// The Policy changes to review, for a `Standards-Version` that is
+    /// behind.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub policy_changes: Vec<crate::policychecklist::PolicyChange>,
     /// A real command that shows the same thing, where one exists.
     /// dbranch is a learning tool: a finding a person cannot verify
     /// for themselves is a finding they have to take on trust.
@@ -103,6 +107,7 @@ impl Finding {
             severity,
             message,
             items: Vec::new(),
+            policy_changes: Vec::new(),
             command: None,
             sources: crate::cite::for_check(check),
         }
@@ -110,6 +115,14 @@ impl Finding {
 
     pub(crate) fn with_command(mut self, command: String) -> Self {
         self.command = Some(command);
+        self
+    }
+
+    pub(crate) fn with_policy_changes(
+        mut self,
+        changes: Vec<crate::policychecklist::PolicyChange>,
+    ) -> Self {
+        self.policy_changes = changes;
         self
     }
 
@@ -1268,6 +1281,9 @@ pub struct CheckOptions {
     pub debs: Vec<std::path::PathBuf>,
     /// Emit the findings as JSON instead of prose.
     pub json: bool,
+    /// Policy's upgrading checklist, in reStructuredText; `None` reads
+    /// the installed one ([`crate::policychecklist::INSTALLED`]).
+    pub policy_checklist: Option<std::path::PathBuf>,
 }
 
 /// Run the checks and report. Returns the findings.
@@ -1290,6 +1306,10 @@ pub fn run(opts: &CheckOptions, ui: &crate::ui::Ui) -> Result<Vec<Finding>, Stri
         ));
     }
 
+    // Before the checks, so that a wrong path doesn't cost their results.
+    if let Some(path) = &opts.policy_checklist {
+        crate::policychecklist::read(path).map_err(|why| format!("--policy-checklist: {why}"))?;
+    }
     if opts.archive {
         sandogasa_cli::require_tools(&crate::archivecheck::TOOLS)?;
     }
@@ -1459,6 +1479,7 @@ pub fn run(opts: &CheckOptions, ui: &crate::ui::Ui) -> Result<Vec<Finding>, Stri
         upstream_version(&header.version),
     ));
 
+    let mut packaged = BTreeSet::new();
     // Running without a built package is a mode, not an omission:
     // some of this is worth knowing before a build and the rest
     // needs one afterwards. Saying "pass --deb" every time would be
@@ -1476,7 +1497,6 @@ pub fn run(opts: &CheckOptions, ui: &crate::ui::Ui) -> Result<Vec<Finding>, Stri
         findings.extend(stale_build_findings(&header.version, &built));
 
         ui.step("Compare what the source ships against what the packages install");
-        let mut packaged = BTreeSet::new();
         for deb in &opts.debs {
             packaged.extend(deb_contents(deb, ui, &opts.repo)?);
         }
@@ -1505,6 +1525,9 @@ pub fn run(opts: &CheckOptions, ui: &crate::ui::Ui) -> Result<Vec<Finding>, Stri
         findings.extend(smoke_findings(&results, &install));
     }
 
+    ui.step("Compare Standards-Version with Debian Policy's upgrading checklist");
+    findings.extend(standards_finding(opts, &packaged)?);
+
     let compared = match opts.archive {
         true => crate::archivecheck::run(
             ui,
@@ -1519,6 +1542,40 @@ pub fn run(opts: &CheckOptions, ui: &crate::ui::Ui) -> Result<Vec<Finding>, Stri
     report(&findings, opts.json);
     compared.map_err(|why| format!("not fully compared with the archive: {why}"))?;
     Ok(findings)
+}
+
+/// The Policy changes to review before updating `Standards-Version`
+/// ([`crate::policychecklist`]). Without the installed checklist, a note
+/// says where to get it; one named on the command line has to be there.
+fn standards_finding(
+    opts: &CheckOptions,
+    packaged: &BTreeSet<String>,
+) -> Result<Option<Finding>, String> {
+    let Ok(control) = std::fs::read_to_string(opts.repo.join("debian/control")) else {
+        return Ok(None);
+    };
+    let package = crate::policychecklist::Package {
+        control: &control,
+        installed: (!opts.debs.is_empty()).then_some(packaged),
+    };
+    if let Some(path) = &opts.policy_checklist {
+        return crate::policychecklist::finding(path, &package)
+            .map_err(|why| format!("--policy-checklist: {why}"));
+    }
+    let installed = std::path::Path::new(crate::policychecklist::INSTALLED);
+    if !installed.is_file() {
+        eprintln!(
+            "note: Standards-Version not compared with Debian Policy's upgrading \
+             checklist — install debian-policy, or name a copy with --policy-checklist"
+        );
+        return Ok(None);
+    }
+    Ok(
+        crate::policychecklist::finding(installed, &package).unwrap_or_else(|why| {
+            eprintln!("note: Standards-Version not checked: {why}");
+            None
+        }),
+    )
 }
 
 /// Run a command that changes nothing the user owns, narrating it as
@@ -2201,13 +2258,24 @@ pub(crate) fn deb_contents(
 /// The installed path on one `dpkg-deb -c` line, or `None` when the
 /// line names no file.
 ///
-/// Two shapes have to be read rather than assumed. A symlink line
-/// ends `./usr/bin/x -> target`, so the last field is the *target*
-/// and not the path; and a directory line ends in `/`, which is not
+/// The path is all that follows the mode, owner, size, date and time,
+/// as it can have spaces in it. A symlink line goes on with
+/// ` -> target`, and a hard link's with ` link to target`, neither of
+/// which is the path; and a directory line ends in `/`, which is not
 /// something that can be installed or run.
 fn deb_entry_path(line: &str) -> Option<String> {
-    let path = line.split(" -> ").next().unwrap_or(line);
-    let path = path.split_whitespace().last()?;
+    let mut path = line.trim_start();
+    for _ in 0..5 {
+        path = path.split_once(char::is_whitespace)?.1.trim_start();
+    }
+    // The first character of the mode says which kind of link it is, so
+    // that a file with one of these in its name keeps it.
+    let link = match line.trim_start().chars().next()? {
+        'l' => " -> ",
+        'h' => " link to ",
+        _ => "\0",
+    };
+    let path = path.split(link).next()?;
     (!path.ends_with('/')).then(|| path.to_string())
 }
 
@@ -2521,6 +2589,21 @@ pub fn render_styled(findings: &[Finding], color: bool) -> String {
         for item in &finding.items {
             out.push_str(&format!("    - {item}\n"));
         }
+        for change in &finding.policy_changes {
+            for line in policy_change_lines(change) {
+                out.push_str(&format!("{line}\n"));
+            }
+            for url in &change.urls {
+                match color {
+                    true => out.push_str(&format!(
+                        "      {}{url}{}\n",
+                        dim.render(),
+                        dim.render_reset()
+                    )),
+                    false => out.push_str(&format!("      {url}\n")),
+                }
+            }
+        }
         if let Some(command) = &finding.command {
             let wrapped = wrap_command(command, 4, 78);
             match color {
@@ -2540,6 +2623,33 @@ pub fn render_styled(findings: &[Finding], color: bool) -> String {
         }
     }
     out
+}
+
+/// A Policy change as a report lists it, wrapped, without its links:
+/// its version, section and text, then what dbranch found.
+fn policy_change_lines(change: &crate::policychecklist::PolicyChange) -> Vec<String> {
+    let mut paragraphs = change.text.clone();
+    let start = format!("{}, {}: ", change.version, change.section);
+    match paragraphs.first_mut() {
+        Some(first) => first.insert_str(0, &start),
+        None => paragraphs.push(start),
+    }
+    paragraphs.extend(change.checked.as_ref().map(|c| c.text()));
+    let wrapped: Vec<String> = paragraphs
+        .iter()
+        .flat_map(|p| {
+            let text = sandogasa_cli::wrap_prefixed(p, "", 72);
+            text.lines().map(str::to_string).collect::<Vec<_>>()
+        })
+        .collect();
+    wrapped
+        .iter()
+        .enumerate()
+        .map(|(at, line)| match at {
+            0 => format!("    - {line}"),
+            _ => format!("      {line}"),
+        })
+        .collect()
 }
 
 /// The lines naming where a finding's rule comes from: each source
@@ -3656,6 +3766,7 @@ mod tests {
         )
         .unwrap();
         let opts = CheckOptions {
+            policy_checklist: None,
             archive: false,
             repo: dir.path().to_path_buf(),
             debs: Vec::new(),
@@ -3680,6 +3791,7 @@ mod tests {
         )
         .unwrap();
         let opts = CheckOptions {
+            policy_checklist: None,
             archive: false,
             repo: dir.path().to_path_buf(),
             debs: Vec::new(),
@@ -3697,6 +3809,7 @@ mod tests {
     fn a_tree_with_no_debian_directory_is_an_error_not_a_pass() {
         let dir = tempfile::tempdir().unwrap();
         let opts = CheckOptions {
+            policy_checklist: None,
             archive: false,
             repo: dir.path().to_path_buf(),
             debs: Vec::new(),
@@ -3774,6 +3887,20 @@ mod tests {
             deb_entry_path("drwxr-xr-x root/root 0 2026-10-19 10:00 ./usr/bin/"),
             None
         );
+        let path = |line| deb_entry_path(line).unwrap();
+        assert_eq!(
+            path("-rw-r--r-- root/root       12 2026-10-19 10:00 ./usr/share/x/A  library.html"),
+            "./usr/share/x/A  library.html"
+        );
+        assert_eq!(
+            path("hrwxr-xr-x root/root 0 2026-10-19 10:00 ./sbin/x link to ./usr/sbin/y"),
+            "./sbin/x"
+        );
+        assert_eq!(
+            path("-rw-r--r-- root/root 1 2026-10-19 10:00 ./usr/share/a -> b"),
+            "./usr/share/a -> b"
+        );
+        assert_eq!(deb_entry_path("not a listing"), None);
     }
 
     #[test]
@@ -4068,6 +4195,7 @@ mod tests {
     fn a_deb_that_is_not_there_stops_the_run_naming_where_it_looked() {
         let dir = fixture("1.2.3-1");
         let opts = CheckOptions {
+            policy_checklist: None,
             archive: false,
             repo: dir.path().to_path_buf(),
             debs: vec![std::path::PathBuf::from("definitely-not-here.deb")],
