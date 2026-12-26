@@ -1393,30 +1393,7 @@ pub fn run(opts: &CheckOptions, ui: &crate::ui::Ui) -> Result<Vec<Finding>, Stri
         }
     }
 
-    ui.step("Compare the source's copyright holders with debian/copyright");
-    if sandogasa_cli::tool_exists("dfsg-author-check") {
-        match run_harmless(ui, &crate::plan::author_check_argv(), &opts.repo)
-            .map_err(|e| e.to_string())
-            .and_then(|(code, out)| crate::copyright::author_findings(code, &out))
-        {
-            Ok(found) => {
-                // Nothing here writes, so the patches stay as they are.
-                if has_patches(&debian) && !quilt_records_applied(&opts.repo) {
-                    eprintln!(
-                        "note: copyright holders were read without debian/patches \
-                         applied; `dbranch update --stage copyright` applies them"
-                    );
-                }
-                findings.extend(found);
-            }
-            Err(why) => eprintln!("note: copyright holders not checked: {why}"),
-        }
-    } else {
-        eprintln!(
-            "note: copyright holders not checked — install dfsg-author-check, \
-             which lists the ones debian/copyright does not name"
-        );
-    }
+    findings.extend(copyright_findings(&opts.repo, ui));
 
     ui.step("Look for upstream changes that belong in a patch");
     if debian.join("source/format").is_file()
@@ -1542,6 +1519,100 @@ pub fn run(opts: &CheckOptions, ui: &crate::ui::Ui) -> Result<Vec<Finding>, Stri
     report(&findings, opts.json);
     compared.map_err(|why| format!("not fully compared with the archive: {why}"))?;
     Ok(findings)
+}
+
+/// A tool that checks `debian/copyright`, and how to run and read it.
+struct CopyrightTool {
+    /// What it does, for the narration.
+    step: &'static str,
+    argv: Vec<String>,
+    /// What a note says was not checked without it.
+    what: &'static str,
+    /// The package to install for it, and what it does.
+    install: &'static str,
+    parse: fn(i32, &str) -> Result<Vec<Finding>, String>,
+}
+
+impl CopyrightTool {
+    /// Run the tool: its findings, or `None`, after a note saying why,
+    /// when it isn't installed or couldn't check.
+    fn run(&self, repo: &std::path::Path, ui: &crate::ui::Ui) -> Option<Vec<Finding>> {
+        ui.step(self.step);
+        if !sandogasa_cli::tool_exists(&self.argv[0]) {
+            eprintln!("note: {} not checked — install {}", self.what, self.install);
+            return None;
+        }
+        run_harmless(ui, &self.argv, repo)
+            .map_err(|e| e.to_string())
+            .and_then(|(code, out)| (self.parse)(code, &out))
+            .map_err(|why| eprintln!("note: {} not checked: {why}", self.what))
+            .ok()
+    }
+}
+
+/// What the tools that compare `debian/copyright` with the source
+/// report. None of them is needed to build, so one that is missing or
+/// fails gets a note.
+fn copyright_findings(repo: &std::path::Path, ui: &crate::ui::Ui) -> Vec<Finding> {
+    let debian = repo.join("debian");
+    let mut findings = Vec::new();
+    let mut read_source = false;
+    // Without the file there is nothing for these to read, and lintian
+    // has a tag for that. An old one may not be in UTF-8.
+    let text = match std::fs::read(debian.join("copyright")) {
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!("note: debian/copyright not checked: {e}");
+            None
+        }
+    };
+    if let Some(text) = text {
+        findings.extend(crate::copyright::placeholder_finding(&text));
+        if crate::copyright::is_machine_readable(&text) {
+            let cme = CopyrightTool {
+                step: "Validate debian/copyright against the DEP-5 model (cme)",
+                argv: crate::plan::cme_check_copyright_argv(),
+                what: "copyright format",
+                install: "cme and libconfig-model-dpkg-perl, which validate it",
+                parse: crate::copyright::cme_findings,
+            };
+            findings.extend(cme.run(repo, ui).unwrap_or_default());
+            let lrc = CopyrightTool {
+                step: "Compare the source's licenses with debian/copyright (licensecheck)",
+                argv: crate::plan::lrc_argv(),
+                what: "licenses",
+                install: "licenserecon, which compares them with what licensecheck finds",
+                parse: crate::copyright::license_findings,
+            };
+            let found = lrc.run(repo, ui);
+            read_source |= found.is_some();
+            findings.extend(found.unwrap_or_default());
+        } else {
+            eprintln!(
+                "note: debian/copyright is not in the machine-readable format, so \
+                 its format and licenses were not checked"
+            );
+        }
+    }
+    let holders = CopyrightTool {
+        step: "Compare the source's copyright holders with debian/copyright",
+        argv: crate::plan::author_check_argv(),
+        what: "copyright holders",
+        install: "dfsg-author-check, which lists the ones debian/copyright does not name",
+        parse: crate::copyright::author_findings,
+    };
+    let found = holders.run(repo, ui);
+    read_source |= found.is_some();
+    findings.extend(found.unwrap_or_default());
+    // Nothing here writes, so the patches stay as they are.
+    if read_source && has_patches(&debian) && !quilt_records_applied(repo) {
+        eprintln!(
+            "note: the source's copyright notices were read without debian/patches \
+             applied; `dbranch update --stage copyright` applies them"
+        );
+    }
+    findings
 }
 
 /// The Policy changes to review before updating `Standards-Version`
