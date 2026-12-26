@@ -2302,7 +2302,6 @@ fn copyright_checks(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Erro
         return compare_holders(ui, repo, &file, holders_checked);
     }
     eprint!("{out}");
-    note_upstream_fix_route(repo);
     // After lrc's table, which can be long, and before the offer to
     // rewrite the file.
     check_authors(ui, repo);
@@ -2310,6 +2309,7 @@ fn copyright_checks(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Erro
     let decopy = plan::decopy_shell_line();
     if ui.dry_run || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         report(crate::copyright::mismatch_finding(&cme, &decopy));
+        note_upstream_fix_route(repo);
         return Ok(());
     }
     // Two tools for two amounts of damage: cme keeps the file that is
@@ -2318,7 +2318,7 @@ fn copyright_checks(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Erro
     let options = vec![
         format!("{cme} (reconcile the file that is there)"),
         format!("{decopy} (regenerate it from a scan)"),
-        "neither (leave it and decide later)".to_string(),
+        "neither (edit it by hand, or patch a source file whose notice is wrong)".to_string(),
     ];
     match ui.choose("debian/copyright disagrees with the source", &options) {
         Some(1) => {
@@ -2330,7 +2330,10 @@ fn copyright_checks(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Erro
             return commit_copyright(ui, repo, &file, "Regenerate debian/copyright with decopy");
         }
         Some(0) => {}
-        _ => return Ok(()),
+        _ => {
+            note_upstream_fix_route(repo);
+            return Ok(());
+        }
     }
     // Required here, unlike lrc: the offer was accepted, so failing
     // is better than saying nothing and leaving the file as it was.
@@ -2350,10 +2353,11 @@ fn copyright_checks(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Erro
 /// Say where a fix to a file outside `debian/` has to go, after
 /// something has been found that may need one.
 ///
-/// The findings above are usually about upstream's files -- a license
-/// that disagrees, a holder nobody wrote down, a malformed notice in
-/// a man page -- and on a `3.0 (quilt)` package those cannot be fixed
-/// by committing to this branch. The orig comes from the upstream tag,
+/// A mismatch is mostly a gap in `debian/copyright`, so this comes
+/// after the findings and the offer to fix that file. Now and then
+/// upstream's file is what's wrong -- a stale header, a malformed
+/// notice in a man page -- and on a `3.0 (quilt)` package that cannot
+/// be fixed by committing to this branch. The orig comes from the upstream tag,
 /// so `dpkg-source -b` stops with "aborting due to unexpected upstream
 /// changes" and the packager finds out at build time, having already
 /// made the commit.

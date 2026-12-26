@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### dbranch update suggests a patch last for a copyright mismatch
+
+When `debian/copyright` disagreed with the source, the `copyright` stage
+of `dbranch update` first said that "a fix outside debian/ is a patch",
+with the steps to write one, and only then offered to fix
+`debian/copyright`. For distrobox 1.8.2.6 both mismatches were gaps in
+`debian/copyright`, as most are, and nothing needed a patch.
+
+The note now comes after the offer, when it is turned down or nothing can
+be asked, and says that a patch is for a source file whose own notice is
+wrong (Fixes #395).
+
 ### dbranch update builds against unstable when it uploads
 
 `dbranch update` built in the testing chroot unless `--build-suite` said

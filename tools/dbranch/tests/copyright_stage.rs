@@ -117,6 +117,25 @@ fn a_license_mismatch_and_a_rejected_file_are_reported_with_their_sources() {
 }
 
 #[test]
+fn a_patch_is_named_last_and_only_for_a_wrong_source_file() {
+    let repo = repo(Some(COPYRIGHT), false);
+    let p = &repo.path().join("fnlfmt");
+    std::fs::create_dir(p.join("debian/source")).unwrap();
+    std::fs::write(p.join("debian/source/format"), "3.0 (quilt)\n").unwrap();
+    let bin = stubs(&[("lrc", "echo 'x.c: GPL-2+ != Expat'; exit 3")]);
+    let err = copyright_stage(p, bin.path());
+    let at = |text: &str| {
+        err.find(text)
+            .unwrap_or_else(|| panic!("no {text:?}: {err}"))
+    };
+    assert!(
+        at("disagrees with the source") < at("if a source file's own notice is wrong"),
+        "{err}"
+    );
+    assert!(at("own notice is wrong") < at("gbp pq import"), "{err}");
+}
+
+#[test]
 fn a_passing_file_is_still_checked_for_placeholders_holders_and_years() {
     let repo = repo(
         Some(&COPYRIGHT.replace("License: Expat", "License: Expat\nComment: TODO")),

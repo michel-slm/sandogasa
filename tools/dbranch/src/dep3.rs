@@ -102,7 +102,9 @@ pub fn write_template(repo: &Path) -> Result<PathBuf, String> {
 }
 
 /// Say where a fix to a file outside `debian/` has to go, offering
-/// the template to write it with.
+/// the template to write it with. Worded as the less likely remedy: it
+/// follows a mismatch between `debian/copyright` and the source, which
+/// usually means the former lacks something.
 ///
 /// Best effort, and silent on a native package: this is advice
 /// alongside some other finding, not a check of its own, so a
@@ -114,7 +116,8 @@ pub fn note_route(repo: &Path) {
     }
     let written = write_template(repo).ok();
     eprintln!();
-    eprintln!("note: a fix outside debian/ is a patch, not a commit on this branch.");
+    eprintln!("note: if a source file's own notice is wrong, and not debian/copyright,");
+    eprintln!("  the fix is a patch, not a commit on this branch.");
     eprintln!("  The commit message becomes the patch header, so its DEP-3 fields");
     eprintln!("  -- Forwarded: above all -- are what say the fix went upstream:");
     eprintln!();

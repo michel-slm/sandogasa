@@ -767,7 +767,9 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   offered `cme update dpkg-copyright`, which reconciles the file that
   is there, or `decopy > debian/copyright`, which regenerates it from
   a scan of the source; either lands in a commit of its own, since
-  both rewrite the whole file rather than the disputed field. A
+  both rewrite the whole file rather than the disputed field. When
+  neither is taken, a note gives the steps for the rarer case where a
+  source file's own notice is wrong, which needs a patch. A
   non-interactive run reports and carries on, and a missing `lrc` is a
   note rather than a failure. Placeholders are reported separately
   (`no-info-found` from `cme`, `TODO` from `decopy`): `lrc` passes
