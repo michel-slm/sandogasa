@@ -1814,6 +1814,14 @@ sits one level inside its temporary directory, because the copyright
 stage writes its scan beside the repository. Coverage from these runs
 counts, since the binary links the same library.
 
+`dbranch check` runs `cme`, `lrc` and `dfsg-author-check` as well, and
+reads them with the same functions in `copyright.rs`, but never writes:
+it takes the tree as it is, without applying `debian/patches`, and
+leaves the offer to fix the file to the stage. `cme` 1.049 prints
+`INFO:` lines about its own model for every package, and colors the rest
+even in a pipe, so compare a new version's output for a valid file
+before trusting that anything it prints is a problem.
+
 ## A step that reads the environment takes every path in some test run
 
 `claim_packaging` sets `Maintainer` from `DEBFULLNAME`/`DEBEMAIL` and

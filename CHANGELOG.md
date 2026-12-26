@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### dbranch check validates debian/copyright and compares licenses
+
+`dbranch check` named the copyright holders that `debian/copyright`
+lacks, but not a file whose license it gets wrong, or a mistake in its
+format. Only the `copyright` stage of `dbranch update` looked for those,
+so a run without that stage didn't, and ftp-master reviews the file when
+a package goes through NEW.
+
+`dbranch check` now runs `cme` and `lrc` as well, where they are
+installed, and reports placeholders such as `TODO`. It lists each file
+whose license differs, and never edits `debian/copyright` (Refs #357).
+
+### dbranch update no longer warns about every debian/copyright
+
+With `cme` 1.049 installed, the `copyright` stage of `dbranch update`
+said that "cme is unhappy with debian/copyright" for every package. That
+version prints `INFO:` lines about its own model for a valid file too,
+and `dbranch` took any output for a problem. It now leaves those lines
+out, and lists the problems under the warning.
+
 ### dbranch checks for dput-ng before a Debusine upload
 
 `dbranch update --debusine` and `rebuild --debusine` built and linted the

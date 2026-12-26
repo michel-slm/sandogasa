@@ -252,11 +252,8 @@ suite, looks for the branches `debian/gbp.conf` names, tries the
 patches in the order `series` lists them (in a temporary copy of the
 files they change) and refuses one that needs fuzz, as `dpkg-source`
 does, flags one that was copied off the patch-queue branch rather
-than exported, names the copyright holders in the source that
-`debian/copyright` does not (with `dfsg-author-check`, without applying
-`debian/patches`; when it isn't installed, a note says so), notes whether anything runs the installed
-programs,
-and reports comments left behind by an older release. A `Testsuite:` field does not settle that last one: the
+than exported, notes whether anything runs the installed programs, and
+reports comments left behind by an older release. A `Testsuite:` field does not settle that last one: the
 generated suites exercise a package's library and never `/usr/bin`,
 so the finding names the suite rather than claiming there is no
 autopkgtest. `--deb <file>` adds the two checks that need a built
@@ -266,6 +263,22 @@ check a build can never do, because a build does not run the program:
 it extracts each package and invokes every `/usr/bin` entry with
 `--help`, which is how a missing support file turns into a visible
 failure rather than a user's first impression.
+
+It also checks `debian/copyright` with the tools the `copyright` stage
+of `update` uses, but only reports: it doesn't edit the file or offer
+to. Each tool runs if it is installed, and a note names the ones that
+aren't:
+
+- `cme` (with `libconfig-model-dpkg-perl`) validates its format;
+- `lrc` (`licenserecon`) lists the files whose license, as
+  `licensecheck` reads it, isn't the one `debian/copyright` gives;
+- `dfsg-author-check` lists the copyright holders in the source that
+  `debian/copyright` doesn't name.
+
+The first two need the machine-readable format, which Policy leaves
+optional. Placeholders such as `TODO` are reported too. The source is
+read without `debian/patches` applied, which a note says when there are
+any; the `copyright` stage applies them.
 
 `--archive` compares the packaging remote, the one the current branch
 tracks, with the version in unstable, over the network: whether someone
@@ -770,10 +783,10 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   copied from the entry that covers the file now.
 
   `cme check dpkg-copyright` validates the file against the DEP-5
-  model — it reports only through its output and exits 0 either way, so
-  anything it prints is the finding. A stanza with two `Copyright:`
-  fields passes every other check here and loses a holder to a
-  stricter parser.
+  model — it exits 0 after a warning, so what it prints is the
+  finding, but for its `INFO:` lines, which are about `cme` itself. A
+  stanza with two `Copyright:` fields passes every other check here
+  and loses a holder to a stricter parser.
 
   `lrc` (licenserecon) then compares `debian/copyright` to what
   `licensecheck` finds. A new upstream release is what brings new

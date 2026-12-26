@@ -320,22 +320,6 @@ fn count(holders: usize) -> String {
     }
 }
 
-/// What `cme check dpkg-copyright` printed, as a finding: it exits 0
-/// for a file it rejects as well as one it accepts, so whatever it
-/// says is the finding, and silence is the only pass.
-pub fn syntax_finding(cme_output: &str) -> Option<Finding> {
-    if cme_output.trim().is_empty() {
-        return None;
-    }
-    Some(Finding::new(
-        "copyright-syntax",
-        Severity::Warning,
-        "cme is unhappy with debian/copyright above; it exits 0 either way, \
-         so what it printed is the finding"
-            .to_string(),
-    ))
-}
-
 /// `lrc` found a license debian/copyright does not declare, or the
 /// reverse, with the two commands that can reconcile it.
 pub fn mismatch_finding(cme: &str, decopy: &str) -> Finding {
@@ -347,6 +331,144 @@ pub fn mismatch_finding(cme: &str, decopy: &str) -> Finding {
              is there, {decopy} regenerates it from a scan"
         ),
     )
+}
+
+/// Whether a `debian/copyright` is in the machine-readable format,
+/// which `cme` and `lrc` need and Policy leaves optional: its header
+/// paragraph has a `Format` field (`Format-Specification` in old ones).
+pub fn is_machine_readable(text: &str) -> bool {
+    text.lines()
+        .filter_map(|line| line.split_once(':'))
+        .any(|(name, _)| {
+            name.eq_ignore_ascii_case("Format") || name.eq_ignore_ascii_case("Format-Specification")
+        })
+}
+
+/// The findings in what `cme check dpkg-copyright` printed, a line per
+/// item, or why there are none to read.
+///
+/// The status doesn't tell a bad file from a `cme` that could not run:
+/// it exits 0 after a warning, such as a field given twice, and with
+/// 2, 25 or 255 after an error, such as a missing field, a line that
+/// is no field or an undeclared license, but also with 255 without the
+/// dpkg-copyright model. So a failure is told by what Perl says of it.
+///
+/// Its `INFO:` lines are not about the file: 1.049 prints six about
+/// its own model for every package. It colors some of the rest, even
+/// in a pipe.
+pub fn cme_findings(code: i32, output: &str) -> Result<Vec<Finding>, String> {
+    let output = anstream::adapter::strip_str(output).to_string();
+    let lines: Vec<String> = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("INFO:"))
+        .map(printable)
+        .collect();
+    if code != 0 {
+        // A missing model or Perl module, or one built for another Perl.
+        let not_run = lines.iter().find(|line| {
+            ["Can't locate ", "Can't load ", "Perl API version "]
+                .iter()
+                .any(|start| line.starts_with(start))
+        });
+        if let Some(line) = not_run {
+            return Err(format!("cme failed (exit {code}): {line}"));
+        }
+        if lines.is_empty() {
+            return Err(format!("cme failed (exit {code})"));
+        }
+    }
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![
+        Finding::new(
+            "copyright-syntax",
+            Severity::Warning,
+            "cme reports problems in debian/copyright's format:".to_string(),
+        )
+        .with_items(lines)
+        .with_command(crate::plan::cme_check_copyright_argv().join(" ")),
+    ])
+}
+
+/// The findings in what `lrc` printed, a file per item, or why there
+/// are none to read. It exits 3 when a license differs, and 1 when it
+/// could not run, with the reason among its progress lines and before
+/// its whole help text. It exits 0 when `licensecheck` could not run,
+/// or the source could not be read, and says that nothing differs.
+pub fn license_findings(code: i32, output: &str) -> Result<Vec<Finding>, String> {
+    let lines = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.ends_with("....") && !line.contains("Versions:"));
+    if code != 3 {
+        let failed = lines
+            .clone()
+            .find(|line| line.starts_with("Failed to "))
+            .filter(|_| code == 0);
+        if code == 0 && failed.is_none() {
+            return Ok(Vec::new());
+        }
+        return Err(
+            match failed.or(lines.clone().find(|line| !line.is_empty())) {
+                Some(line) => format!("lrc failed (exit {code}): {}", printable(line)),
+                None => format!("lrc failed (exit {code})"),
+            },
+        );
+    }
+    // Options in debian/lrc.config change the output: the table's
+    // heading is `d/copyright      | licensecheck`, or `| grep` with
+    // --grep. --long lists the files that agree too.
+    let mut rows: Vec<String> = lines
+        .clone()
+        .skip_while(|line| !(line.contains("d/copyright") && line.contains('|')))
+        .skip(1)
+        .filter(|line| !line.is_empty() && !same_license(line))
+        .map(printable)
+        .collect();
+    if rows.is_empty() {
+        // --format prints the two licenses and the file on a line each,
+        // and an empty line after them.
+        let lines: Vec<&str> = lines.collect();
+        rows = lines
+            .split(|line| line.is_empty())
+            .filter_map(|group| match group {
+                [declared, found, file] if declared != found => {
+                    Some(printable(&format!("{declared} | {found} {file}")))
+                }
+                _ => None,
+            })
+            .collect();
+    }
+    Ok(vec![
+        Finding::new(
+            "copyright-license-mismatch",
+            Severity::Warning,
+            "debian/copyright gives another license for these files than \
+             lrc finds in them. Each line has debian/copyright's \
+             license, the one found, and the file. lrc can misread a \
+             notice, so look at the file first; `dbranch update --stage \
+             copyright` offers to reconcile debian/copyright."
+                .to_string(),
+        )
+        .with_items(rows)
+        .with_command(crate::plan::lrc_argv().join(" ")),
+    ])
+}
+
+/// Whether a row of `lrc`'s table, `<declared> | <found> <file>`, has
+/// the same license twice. The one found is longer when what follows
+/// the declared one goes on with it, as in `GPL-2 and Expat`.
+fn same_license(row: &str) -> bool {
+    let Some((declared, rest)) = row.split_once('|') else {
+        return false;
+    };
+    rest.trim_start()
+        .strip_prefix(declared.trim())
+        .filter(|rest| rest.starts_with(' '))
+        .and_then(|rest| rest.split_whitespace().next())
+        .is_some_and(|word| !["and", "or", "with"].contains(&word))
 }
 
 /// [`placeholder_warning`] as a finding.
@@ -391,6 +513,38 @@ pub fn unattributed_finding(existing: &str, generated: &str, scan: &str) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trimmed from licenserecon 20.1's output for drgn, exit 3.
+    const LRC: &str = "\
+en: Versions: licenserecon '20.1'  licensecheck '3.3.9-1'
+
+Parsing Source Tree  ....
+Reading d/copyright  ....
+Running licensecheck ....
+
+d/copyright      | licensecheck
+
+LGPL-2.1+        | Apache-2.0        docs/exts/details.py
+LGPL-2.1+        | GPL-3             vmtest/prune.py
+
+";
+
+    /// The start of its output for a free-form file, exit 1; its help
+    /// text, with a sample table in it, follows.
+    const LRC_FREE_FORM: &str = "\
+en: Versions: licenserecon '20.1'  licensecheck '3.3.9-1'
+
+Parsing Source Tree  ....
+Reading d/copyright  ....
+Invalid DEP-5 header in debian/copyright
+Failed to process debian/copyright
+
+licenserecon: Check licenses in debian/copyright against licensecheck or grep.
+
+        debian/copyright| licensecheck
+
+        LGPL-2.1+       | GPL-2+       test/src/config/chan.c
+";
 
     /// Trimmed from 0.1.9's report on libkdumpfile 0.5.6-1, with a
     /// near match added from a small tree of its own.
@@ -629,12 +783,8 @@ mod tests {
             f.message
         };
 
-        assert!(syntax_finding(" \n").is_none(), "silence is a pass");
-        let m = cited(
-            syntax_finding("Warning in 'Files:*': ...").unwrap(),
-            "copyright-syntax",
-        );
-        assert!(m.contains("exits 0 either way"), "{m}");
+        let mut found = cme_findings(0, "Warning in 'Files:*': ...").unwrap();
+        cited(found.remove(0), "copyright-syntax");
 
         let m = cited(
             mismatch_finding("cme update dpkg-copyright", "decopy > debian/copyright"),
@@ -696,5 +846,116 @@ mod tests {
             text.contains("https://wiki.debian.org/CopyrightReviewTools#licenserecon"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_copyright_format_field_makes_it_machine_readable() {
+        assert!(is_machine_readable(
+            "Format: https://example.org\nSource: x\n"
+        ));
+        assert!(is_machine_readable("\nformat-specification: x\n"));
+        assert!(!is_machine_readable(
+            "This package is in a Format of its own.\n"
+        ));
+    }
+
+    #[test]
+    fn cme_output_is_listed_and_a_failure_is_not_a_finding() {
+        // cme 1.049's output for a valid file, and for one with two
+        // Copyright fields in a stanza.
+        let info = "INFO: Model Dpkg::Copyright class: accept attribute should \
+                    feature a pattern parameter, using name instead\n";
+        let double = "\u{1b}[34mdouble entry for Files:\"*\" Copyright, appending value\u{1b}[0m\n";
+        assert!(cme_findings(0, "\n").unwrap().is_empty());
+        assert!(cme_findings(0, info).unwrap().is_empty());
+        let found = cme_findings(0, &format!("{info}{double}")).unwrap();
+        assert_eq!(found[0].check, "copyright-syntax");
+        assert_eq!(
+            found[0].items,
+            ["double entry for Files:\"*\" Copyright, appending value"]
+        );
+        // An error in the file exits non-zero, and is listed whole.
+        let missing = "Configuration item 'Files:\"*\" Copyright' has a wrong value:\n\
+                       \tUndefined mandatory value.\n";
+        let found = cme_findings(2, &format!("{info}{missing}")).unwrap();
+        assert_eq!(
+            found[0].items,
+            [
+                "Configuration item 'Files:\"*\" Copyright' has a wrong value:",
+                "Undefined mandatory value."
+            ]
+        );
+        // A cme without the model says nothing about the file.
+        let err = cme_findings(
+            255,
+            "Can't locate model for application 'dpkg-copyright'.\nRun 'cme list'\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "cme failed (exit 255): Can't locate model for application 'dpkg-copyright'."
+        );
+        assert_eq!(cme_findings(1, "").unwrap_err(), "cme failed (exit 1)");
+    }
+
+    #[test]
+    fn lrc_rows_are_listed_and_a_failure_is_not_a_finding() {
+        assert!(
+            license_findings(0, "No significant differences found\n")
+                .unwrap()
+                .is_empty()
+        );
+        let found = license_findings(3, LRC).unwrap();
+        assert_eq!(found[0].check, "copyright-license-mismatch");
+        assert_eq!(
+            found[0].items,
+            [
+                "LGPL-2.1+        | Apache-2.0        docs/exts/details.py",
+                "LGPL-2.1+        | GPL-3             vmtest/prune.py"
+            ]
+        );
+        // With --grep and with --format in debian/lrc.config.
+        let start = "en: Versions: licenserecon '20.1'\n\nReading d/copyright  ....\n";
+        let grep = format!("{start}\nd/copyright      | grep\n\nGPL-2+  | MIT */  src/a.c\n");
+        assert_eq!(
+            license_findings(3, &grep).unwrap()[0].items,
+            ["GPL-2+  | MIT */  src/a.c"]
+        );
+        // A paragraph lrc notes as missing is no part of the list.
+        let format = format!(
+            "{start}  Missing Files: Paragraph for debian/\n\n\
+             GPL-2+\nExpat\nsrc/a.c\n\nExpat\nExpat\nsrc/b.c\n\n"
+        );
+        assert_eq!(
+            license_findings(3, &format).unwrap()[0].items,
+            ["GPL-2+ | Expat src/a.c"]
+        );
+        // --long lists the files that agree as well.
+        let long = format!(
+            "{start}\nd/copyright      | licensecheck\n\n\
+             Expat            | Expat             src/a.c\n\
+             GPL-2            | GPL-2 and Expat   src/b.c\n\
+             LGPL-2.1+ or Expat | LGPL-2.1+ or Expat src/c.c\n\
+             LGPL-2.1+ or Expat | LGPL-2.1+ or Expat and GPL-3 src/d.c\n"
+        );
+        assert_eq!(
+            license_findings(3, &long).unwrap()[0].items,
+            [
+                "GPL-2            | GPL-2 and Expat   src/b.c",
+                "LGPL-2.1+ or Expat | LGPL-2.1+ or Expat and GPL-3 src/d.c"
+            ]
+        );
+        // Without licensecheck it exits 0, having compared nothing.
+        let failed =
+            format!("{start}Failed to run licensecheck\n\nNo significant differences found\n");
+        assert_eq!(
+            license_findings(0, &failed).unwrap_err(),
+            "lrc failed (exit 0): Failed to run licensecheck"
+        );
+        assert_eq!(
+            license_findings(1, LRC_FREE_FORM).unwrap_err(),
+            "lrc failed (exit 1): Invalid DEP-5 header in debian/copyright"
+        );
+        assert_eq!(license_findings(1, "").unwrap_err(), "lrc failed (exit 1)");
     }
 }

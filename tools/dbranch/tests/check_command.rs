@@ -233,6 +233,67 @@ fn copyright_holders_are_checked_when_dfsg_author_check_is_installed() {
     assert!(out.contains("upstream/latest"), "{out}");
 }
 
+#[test]
+fn copyright_format_and_licenses_are_checked_with_the_tools_installed() {
+    let repo = repo();
+    let p = &repo.path().join("damo");
+    let copyright = |text: &str| std::fs::write(p.join("debian/copyright"), text).unwrap();
+    // With a Latin-1 name in it, as an old file may have.
+    std::fs::write(
+        p.join("debian/copyright"),
+        b"Format: https://example.org/\nSource: TODO\n\nFiles: *\n\
+          Copyright: Ren\xe9\nLicense: GPL-2\n",
+    )
+    .unwrap();
+    let bin = stubs(0);
+    let install = |name: &str, body: &str| {
+        sandogasa_config::test_support::install_stand_in(
+            &bin.path().join(name),
+            &format!("#!/bin/sh\n{body}\n"),
+        );
+    };
+    // Neither installed: a note each, and the placeholder all the same.
+    let (ok, out, err) = check(p, bin.path(), &[]);
+    assert!(ok, "{err}");
+    assert!(err.contains("copyright format not checked"), "{err}");
+    assert!(err.contains("licenses not checked"), "{err}");
+    assert!(out.contains("still says TODO"), "{out}");
+
+    install("cme", "echo \"Warning in 'Files:*': odd\"");
+    install(
+        "lrc",
+        "echo 'd/copyright      | licensecheck'; echo; \
+         echo 'GPL-2            | Expat             damo.py'; exit 3",
+    );
+    let (ok, out, err) = check(p, bin.path(), &["--json"]);
+    assert!(ok, "a mismatch does not fail the run: {out}{err}");
+    assert!(!err.contains("licenses not checked"), "{err}");
+    assert!(err.contains("read without debian/patches applied"), "{err}");
+    let findings: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let items = |check: &str| {
+        findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["check"] == check)
+            .unwrap_or_else(|| panic!("no {check}: {out}"))["items"]
+            .clone()
+    };
+    assert_eq!(items("copyright-syntax")[0], "Warning in 'Files:*': odd");
+    assert_eq!(
+        items("copyright-license-mismatch")[0],
+        "GPL-2            | Expat             damo.py"
+    );
+
+    // Policy leaves the format optional: a free-form file isn't run
+    // through tools that need it.
+    copyright("This package is under the GPL, version 2.\n");
+    let (ok, out, err) = check(p, bin.path(), &[]);
+    assert!(ok, "{err}");
+    assert!(err.contains("not in the machine-readable format"), "{err}");
+    assert!(!out.contains("licensecheck"), "{out}");
+}
+
 /// Policy's upgrading checklist and the manual it is part of, laid out
 /// as the debian-policy package installs them. Returns the checklist.
 fn policy(dir: &Path) -> PathBuf {

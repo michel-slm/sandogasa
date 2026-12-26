@@ -95,12 +95,15 @@ const COPYRIGHT: &str = "Format: https://www.debian.org/doc/packaging-manuals/co
 fn a_license_mismatch_and_a_rejected_file_are_reported_with_their_sources() {
     let repo = repo(Some(COPYRIGHT), false);
     let bin = stubs(&[
-        ("cme", "echo \"Warning in 'Files:*': odd\""),
+        (
+            "cme",
+            "echo 'INFO: Model Dpkg::Copyright class: x'; echo \"Warning in 'Files:*': odd\"",
+        ),
         ("lrc", "echo 'x.c: GPL-2+ != Expat'; exit 3"),
     ]);
     let err = copyright_stage(&repo.path().join("fnlfmt"), bin.path());
     assert!(err.contains("Warning in 'Files:*': odd"), "{err}");
-    assert!(err.contains("warning: cme is unhappy"), "{err}");
+    assert!(err.contains("warning: cme reports problems"), "{err}");
     assert!(
         err.contains("see: DEP-5, Machine-readable debian/copyright file"),
         "{err}"
@@ -162,7 +165,7 @@ fn a_passing_file_is_still_checked_for_placeholders_holders_and_years() {
         err.contains("https://wiki.debian.org/CopyrightReviewTools#decopy"),
         "{err}"
     );
-    assert!(!err.contains("cme is unhappy"), "silence is a pass: {err}");
+    assert!(!err.contains("cme reports"), "silence is a pass: {err}");
 }
 
 #[test]
