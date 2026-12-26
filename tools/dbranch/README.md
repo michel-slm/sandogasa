@@ -770,10 +770,10 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   copied from the entry that covers the file now.
 
   `cme check dpkg-copyright` validates the file against the DEP-5
-  model — it reports only through its output and exits 0 either way, so
-  anything it prints is the finding. A stanza with two `Copyright:`
-  fields passes every other check here and loses a holder to a
-  stricter parser.
+  model — it exits 0 after a warning, so what it prints is the
+  finding, but for its `INFO:` lines, which are about `cme` itself. A
+  stanza with two `Copyright:` fields passes every other check here
+  and loses a holder to a stricter parser.
 
   `lrc` (licenserecon) then compares `debian/copyright` to what
   `licensecheck` finds. A new upstream release is what brings new

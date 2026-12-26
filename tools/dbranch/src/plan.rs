@@ -675,9 +675,8 @@ pub fn lrc_argv() -> Vec<String> {
 /// `cme check dpkg-copyright` — validate the file against the DEP-5
 /// model.
 ///
-/// Reports through its output and **always exits 0**, even for a file
-/// it rejects, so the status says nothing and anything it prints is
-/// the finding. Measured on a `Files: debian/*` stanza carrying two
+/// Reports through its output: it exits 0 after a warning, so what it
+/// prints is the finding, but for its `INFO:` lines. Measured on a `Files: debian/*` stanza carrying two
 /// `Copyright:` fields: "double entry ... appending value", exit 0.
 pub fn cme_check_copyright_argv() -> Vec<String> {
     argv(&["cme", "check", "dpkg-copyright"])

@@ -320,22 +320,6 @@ fn count(holders: usize) -> String {
     }
 }
 
-/// What `cme check dpkg-copyright` printed, as a finding: it exits 0
-/// for a file it rejects as well as one it accepts, so whatever it
-/// says is the finding, and silence is the only pass.
-pub fn syntax_finding(cme_output: &str) -> Option<Finding> {
-    if cme_output.trim().is_empty() {
-        return None;
-    }
-    Some(Finding::new(
-        "copyright-syntax",
-        Severity::Warning,
-        "cme is unhappy with debian/copyright above; it exits 0 either way, \
-         so what it printed is the finding"
-            .to_string(),
-    ))
-}
-
 /// `lrc` found a license debian/copyright does not declare, or the
 /// reverse, with the two commands that can reconcile it.
 pub fn mismatch_finding(cme: &str, decopy: &str) -> Finding {
@@ -347,6 +331,54 @@ pub fn mismatch_finding(cme: &str, decopy: &str) -> Finding {
              is there, {decopy} regenerates it from a scan"
         ),
     )
+}
+
+/// The findings in what `cme check dpkg-copyright` printed, a line per
+/// item, or why there are none to read.
+///
+/// The status doesn't tell a bad file from a `cme` that could not run:
+/// it exits 0 after a warning, such as a field given twice, and with
+/// 2, 25 or 255 after an error, such as a missing field, a line that
+/// is no field or an undeclared license, but also with 255 without the
+/// dpkg-copyright model. So a failure is told by what Perl says of it.
+///
+/// Its `INFO:` lines are not about the file: 1.049 prints six about
+/// its own model for every package. It colors some of the rest, even
+/// in a pipe.
+pub fn cme_findings(code: i32, output: &str) -> Result<Vec<Finding>, String> {
+    let output = anstream::adapter::strip_str(output).to_string();
+    let lines: Vec<String> = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("INFO:"))
+        .map(printable)
+        .collect();
+    if code != 0 {
+        // A missing model or Perl module, or one built for another Perl.
+        let not_run = lines.iter().find(|line| {
+            ["Can't locate ", "Can't load ", "Perl API version "]
+                .iter()
+                .any(|start| line.starts_with(start))
+        });
+        if let Some(line) = not_run {
+            return Err(format!("cme failed (exit {code}): {line}"));
+        }
+        if lines.is_empty() {
+            return Err(format!("cme failed (exit {code})"));
+        }
+    }
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![
+        Finding::new(
+            "copyright-syntax",
+            Severity::Warning,
+            "cme reports problems in debian/copyright's format:".to_string(),
+        )
+        .with_items(lines)
+        .with_command(crate::plan::cme_check_copyright_argv().join(" ")),
+    ])
 }
 
 /// [`placeholder_warning`] as a finding.
@@ -629,12 +661,8 @@ mod tests {
             f.message
         };
 
-        assert!(syntax_finding(" \n").is_none(), "silence is a pass");
-        let m = cited(
-            syntax_finding("Warning in 'Files:*': ...").unwrap(),
-            "copyright-syntax",
-        );
-        assert!(m.contains("exits 0 either way"), "{m}");
+        let mut found = cme_findings(0, "Warning in 'Files:*': ...").unwrap();
+        cited(found.remove(0), "copyright-syntax");
 
         let m = cited(
             mismatch_finding("cme update dpkg-copyright", "decopy > debian/copyright"),
@@ -696,5 +724,44 @@ mod tests {
             text.contains("https://wiki.debian.org/CopyrightReviewTools#licenserecon"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn cme_output_is_listed_and_a_failure_is_not_a_finding() {
+        // cme 1.049's output for a valid file, and for one with two
+        // Copyright fields in a stanza.
+        let info = "INFO: Model Dpkg::Copyright class: accept attribute should \
+                    feature a pattern parameter, using name instead\n";
+        let double = "\u{1b}[34mdouble entry for Files:\"*\" Copyright, appending value\u{1b}[0m\n";
+        assert!(cme_findings(0, "\n").unwrap().is_empty());
+        assert!(cme_findings(0, info).unwrap().is_empty());
+        let found = cme_findings(0, &format!("{info}{double}")).unwrap();
+        assert_eq!(found[0].check, "copyright-syntax");
+        assert_eq!(
+            found[0].items,
+            ["double entry for Files:\"*\" Copyright, appending value"]
+        );
+        // An error in the file exits non-zero, and is listed whole.
+        let missing = "Configuration item 'Files:\"*\" Copyright' has a wrong value:\n\
+                       \tUndefined mandatory value.\n";
+        let found = cme_findings(2, &format!("{info}{missing}")).unwrap();
+        assert_eq!(
+            found[0].items,
+            [
+                "Configuration item 'Files:\"*\" Copyright' has a wrong value:",
+                "Undefined mandatory value."
+            ]
+        );
+        // A cme without the model says nothing about the file.
+        let err = cme_findings(
+            255,
+            "Can't locate model for application 'dpkg-copyright'.\nRun 'cme list'\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "cme failed (exit 255): Can't locate model for application 'dpkg-copyright'."
+        );
+        assert_eq!(cme_findings(1, "").unwrap_err(), "cme failed (exit 1)");
     }
 }

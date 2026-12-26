@@ -2397,21 +2397,24 @@ fn note_upstream_fix_route(repo: &Path) {
 
 /// Validate `debian/copyright` against the DEP-5 model, with `cme`.
 ///
-/// Everything it has to say arrives on its output: it exits 0 for a
-/// file it rejects as well as one it accepts, so there is no status
-/// to test and silence is the only pass. Advisory, like the rest of
-/// this stage -- a malformed copyright is for a person to fix, and
-/// the package still builds meanwhile.
+/// It exits 0 after a warning too, so what it prints is the finding
+/// ([`crate::copyright::cme_findings`]).
+/// Advisory, like the rest of this stage -- a malformed copyright is
+/// for a person to fix, and the package still builds meanwhile.
 fn check_copyright_syntax(ui: &Ui, repo: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if ui.dry_run || !sandogasa_cli::tool_exists("cme") {
         return Ok(());
     }
     ui.step("Validate debian/copyright against the DEP-5 model (cme)");
-    let (_, out) = ui.run_capture(&plan::cme_check_copyright_argv(), repo)?;
-    if let Some(finding) = crate::copyright::syntax_finding(&out) {
-        eprintln!();
-        eprint!("{out}");
-        report(finding);
+    let (code, out) = ui.run_capture(&plan::cme_check_copyright_argv(), repo)?;
+    match crate::copyright::cme_findings(code, &out) {
+        Ok(findings) => {
+            for finding in findings {
+                eprintln!();
+                report(finding);
+            }
+        }
+        Err(why) => eprintln!("note: copyright format not checked: {why}"),
     }
     Ok(())
 }

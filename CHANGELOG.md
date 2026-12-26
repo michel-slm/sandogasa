@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### dbranch update no longer warns about every debian/copyright
+
+With `cme` 1.049 installed, the `copyright` stage of `dbranch update`
+said that "cme is unhappy with debian/copyright" for every package. That
+version prints `INFO:` lines about its own model for a valid file too,
+and `dbranch` took any output for a problem. It now leaves those lines
+out, and lists the problems under the warning.
+
 ### dbranch checks for dput-ng before a Debusine upload
 
 `dbranch update --debusine` and `rebuild --debusine` built and linted the
