@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### dbranch checks for dput-ng before a Debusine upload
+
+`dbranch update --debusine` and `rebuild --debusine` built and linted the
+package, and only then failed with "option -O unknown" where the classic
+`dput` was installed. Only `dput-ng` has that option, and
+`debusine-client` doesn't install it.
+
+Both now check for it before doing any work and say to install `dput-ng`,
+which replaces `dput`. Whatever a Debusine upload needs and is missing,
+the dput profile and the API token included, is listed at once. Other
+uploads work with either `dput` (Resolves #337).
+
 ### dbranch check lists the Policy changes to review
 
 When a package's `Standards-Version` was older than Debian Policy,

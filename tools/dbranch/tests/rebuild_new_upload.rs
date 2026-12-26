@@ -338,3 +338,60 @@ fn a_backport_refuses_a_host_whose_os_release_is_not_debian() {
     assert!(!out.status.success(), "{err}");
     assert!(err.contains("this host is 'ubuntu'"), "{err}");
 }
+
+#[test]
+fn a_debusine_upload_refuses_the_classic_dput_before_building() {
+    let branch = "debian/trixie-backports";
+    let dir = fixture(branch, "0.3.3-1~bpo13+1", "trixie-backports");
+    let bin = stubs();
+    let calls = dir.path().join("calls");
+    let calls_file = calls.display();
+    // The classic dput's help, which has no --override; anything else
+    // it is asked, and any build, is recorded.
+    for (name, body) in [
+        (
+            "dput",
+            format!(
+                "[ \"$1\" = --help ] || {{ echo \"dput $*\" >> {calls_file}; exit 1; }}\n\
+                 echo 'Usage: dput [options] [host] <package(s).changes>'\n\
+                 echo '   -o: Only check the package.'"
+            ),
+        ),
+        ("debuild", format!("echo \"debuild $*\" >> {calls_file}")),
+    ] {
+        sandogasa_config::test_support::install_stand_in(
+            &bin.path().join(name),
+            &format!("#!/bin/sh\n{body}\n"),
+        );
+    }
+    let etc = dir.path().join("etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::write(etc.join("os-release"), "ID=debian\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_dbranch"))
+        .args([
+            "--no-defaults",
+            "rebuild",
+            branch,
+            "--stage",
+            "source,upload",
+            "--debusine",
+            "nobody",
+            "--remote",
+            "origin",
+        ])
+        .current_dir(dir.path().join("fnlfmt"))
+        .env("PATH", bin.path())
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("SANDOGASA_ETC", &etc)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("apt install dput-ng"), "{err}");
+    // The token, which this HOME lacks, is named in the same run.
+    assert!(err.contains("debusine setup"), "{err}");
+    assert!(!calls.exists(), "{err}");
+}

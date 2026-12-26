@@ -170,7 +170,9 @@ stages you run need:
 - `curl` and `debian-distro-info` (`distro-info`) — `find-nmu`; for a
   bug's details also `bts` and `rmadison` (`devscripts`) and
   `reverse-depends` (`ubuntu-dev-tools`)
-- `debusine-client` — only for `--debusine` uploads; it provides the
+- `dput-ng` and `debusine-client` — only for `--debusine` uploads. Of
+  the two `dput` packages, only `dput-ng` can name the workspace
+  (`-O`), and it replaces `dput`; `debusine-client` provides the
   `debusine.debian.net` dput profile and the `debusine setup`
   authentication
 
@@ -955,8 +957,8 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   shipping a single package; `--debusine-project <project>` overrides
   it for a shared workspace hosting several packages (the wiki's
   `r-YOURNAME-PROJECTNAME` pattern). Needs
-  `debusine-client` (the dput profile) and a `debusine setup` token;
-  both are pre-flighted before any work. Ubuntu PPA targets can't use
+  `dput-ng`, `debusine-client` (the dput profile) and a
+  `debusine setup` token; all are pre-flighted before any work. Ubuntu PPA targets can't use
   it (Debusine hosts Debian suites only).
 
   For a **PPA** target, `dbranch` first checks via the Launchpad API

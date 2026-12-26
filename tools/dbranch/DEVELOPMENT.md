@@ -1020,6 +1020,12 @@ Landmines and decisions:
   setup` writes to `~/.config/debusine/client/config.ini`.
   `ensure_debusine_ready` pre-flights both files before any expensive
   work.
+- **Only dput-ng has `-O`, and debusine-client doesn't pull it in.**
+  Classic dput rejects the option once everything is built, so
+  `ensure_debusine_ready` looks for `--override` in `dput --help`
+  first. Both dputs answer `--help` without reading a package (checked
+  with dput 1.2.7 and dput-ng 1.48), and asking for the option rather
+  than the package also works with a wrapper on `PATH`.
 - **The workspace and its publish workflow have to exist before dput
   names them.** dput's debusine method only triggers a workflow in a
   workspace; it cannot create either, so a first upload to a new

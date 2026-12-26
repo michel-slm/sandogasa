@@ -328,6 +328,10 @@ pub fn run(ui: &Ui, repo: &Path, opts: &Options) -> Result<(), Box<dyn std::erro
     // glab is only needed when the push stage actually waits on CI.
     let need_glab = opts.stages.push && !opts.nowait;
     if !ui.dry_run {
+        // First, as ensure_tools suggests the classic dput for a missing one.
+        if opts.stages.upload && opts.debusine.is_some() {
+            ensure_debusine_ready()?;
+        }
         // gbp is used by both the merge stage and `gbp tag`.
         git::ensure_tools(
             opts.stages.merge || opts.stages.tag,
@@ -338,9 +342,6 @@ pub fn run(ui: &Ui, repo: &Path, opts: &Options) -> Result<(), Box<dyn std::erro
             opts.stages.tag,
             false, // rebuild never imports
         )?;
-        if opts.stages.upload && opts.debusine.is_some() {
-            ensure_debusine_ready()?;
-        }
     }
 
     // The merge source: an explicit --source, else the checked-out
@@ -770,6 +771,10 @@ pub fn update(
     // glab is only needed when the push stage actually waits on CI.
     let need_glab = opts.stages.push && !opts.nowait;
     if !ui.dry_run {
+        // First, as ensure_tools suggests the classic dput for a missing one.
+        if opts.stages.upload && opts.debusine.is_some() {
+            ensure_debusine_ready()?;
+        }
         // gbp drives import-orig, dch, and tag; uscan + pristine-tar are
         // the import-orig backends; export-orig needs it too.
         git::ensure_tools(
@@ -781,9 +786,6 @@ pub fn update(
             opts.stages.tag,
             opts.stages.import,
         )?;
-        if opts.stages.upload && opts.debusine.is_some() {
-            ensure_debusine_ready()?;
-        }
         if opts.stages.upload && opts.with_binaries {
             sandogasa_cli::require_tools(&[("debsign", "devscripts", None)])?;
         }
@@ -1650,40 +1652,65 @@ fn changelog_behind(repo: &Path, up: &UpstreamGit, version: &str) -> Option<(Str
     (claimed != newest).then(|| (claimed.to_string(), newest))
 }
 
-/// [`ensure_debusine_ready`], looking for the dput profile under
+/// [`ensure_debusine_ready`], given `dput --help`'s output (`None` when
+/// no `dput` could be run), looking for the dput profile under
 /// `dput_dirs` and for the client config under `home`.
 fn debusine_ready_in(
+    dput_help: Option<&str>,
     dput_dirs: &[&Path],
     home: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut missing = Vec::new();
+    // Classic dput's help names no `--override`, and it rejects `-O`.
+    match dput_help {
+        Some(help) if help.contains("--override") => {}
+        Some(_) => missing.push(
+            "dput-ng: the dput installed has no -O option, which names the workspace. \
+             Run apt install dput-ng (it replaces dput)",
+        ),
+        None => missing.push("dput-ng: no working dput was found. Run apt install dput-ng"),
+    }
     let profile = "profiles/debusine.debian.net.json";
-    let have_profile = dput_dirs.iter().any(|d| d.join(profile).exists());
-    if !have_profile {
-        return Err(
-            "uploading to Debusine needs its dput profile: install debusine-client \
-             (which also provides the dput-ng method it uses)"
-                .into(),
+    if !dput_dirs.iter().any(|d| d.join(profile).exists()) {
+        missing.push(
+            "the debusine.debian.net dput profile. Run apt install debusine-client, \
+             which has it",
         );
     }
     let config = home.map(|h| h.join(".config/debusine/client/config.ini"));
     if !config.is_some_and(|c| c.exists()) {
-        return Err(
-            "uploading to Debusine needs an API token: run debusine setup (from \
-             debusine-client) to authenticate against debusine.debian.net"
-                .into(),
+        missing.push(
+            "an API token for debusine.debian.net. Run debusine setup, from \
+             debusine-client, to get one",
         );
     }
-    Ok(())
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "uploading to Debusine needs:\n  - {}",
+        missing.join("\n  - ")
+    )
+    .into())
 }
 
 /// Cheap pre-flight for a Debusine upload, run before any expensive
-/// work: the debusine.debian.net dput profile ships in debusine-client
-/// (dput-ng's `debusine` method), and the upload triggers workflows
-/// through the Debusine API using the client token `debusine setup`
-/// writes. Both are file checks; failing at dput time after a full
+/// work: the upload's `-O` overrides need dput-ng, the
+/// debusine.debian.net dput profile ships in debusine-client, and the
+/// upload triggers workflows through the Debusine API using the client
+/// token `debusine setup` writes. Failing at dput time after a full
 /// build would waste the run.
 fn ensure_debusine_ready() -> Result<(), Box<dyn std::error::Error>> {
+    // Both dputs answer --help without reading a package or a config.
+    let help = std::process::Command::new("dput")
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
     debusine_ready_in(
+        help.as_deref(),
         &[Path::new("/etc/dput.d"), Path::new("/usr/share/dput-ng")],
         std::env::var_os("HOME").map(PathBuf::from).as_deref(),
     )
@@ -8534,27 +8561,47 @@ E: damo: an-error\n";
         assert_eq!(head_subject(p), "Regenerate debian/copyright with decopy");
     }
 
+    /// The start of each dput's `--help`: dput-ng 1.48's and dput 1.2.7's.
+    const DPUT_NG_HELP: &str = "usage: dput [-h] [-d] [-c FILE]\n  -O, --override OVERRIDE\n";
+    const DPUT_HELP: &str = "Usage: dput [options] [host] <package(s).changes>\n \
+         Supported options (see man page for long forms):\n   \
+         -o: Only check the package.\n";
+
     #[test]
     fn a_debusine_upload_needs_the_dput_profile_and_a_token() {
         let root = tempfile::tempdir().unwrap();
         let dput = root.path().join("dput.d");
         let home = root.path().join("home");
-        let err = debusine_ready_in(&[&dput], Some(&home))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("needs its dput profile"), "{err}");
+        let ready =
+            |home| debusine_ready_in(Some(DPUT_NG_HELP), &[&dput], home).map_err(|e| e.to_string());
+        // Everything missing is named at once.
+        let err = ready(Some(&home)).unwrap_err();
+        assert!(err.contains("install debusine-client"), "{err}");
+        assert!(err.contains("an API token"), "{err}");
+        assert!(!err.contains("install dput-ng"), "{err}");
         std::fs::create_dir_all(dput.join("profiles")).unwrap();
         std::fs::write(dput.join("profiles/debusine.debian.net.json"), "{}").unwrap();
-        let err = debusine_ready_in(&[&dput], Some(&home))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("needs an API token"), "{err}");
-        let err = debusine_ready_in(&[&dput], None).unwrap_err().to_string();
-        assert!(err.contains("needs an API token"), "{err}");
+        let err = ready(Some(&home)).unwrap_err();
+        assert!(!err.contains("install debusine-client"), "{err}");
+        assert!(err.contains("an API token"), "{err}");
+        assert!(ready(None).unwrap_err().contains("an API token"));
         let config = home.join(".config/debusine/client");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("config.ini"), "").unwrap();
-        debusine_ready_in(&[&dput], Some(&home)).unwrap();
+        ready(Some(&home)).unwrap();
+
+        // The rest in place, only dput-ng is asked for.
+        for (help, why) in [
+            (Some(DPUT_HELP), "has no -O option"),
+            (None, "no working dput"),
+        ] {
+            let err = debusine_ready_in(help, &[&dput], Some(&home))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("apt install dput-ng"), "{err}");
+            assert!(err.contains(why), "{err}");
+            assert!(!err.contains("debusine-client"), "{err}");
+        }
     }
 
     #[test]
