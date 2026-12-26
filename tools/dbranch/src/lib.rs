@@ -5,6 +5,7 @@
 //! conflict, regenerate the `~<codename>+<N>` rebuild entry, and
 //! scratch-build.
 
+pub mod archivecheck;
 pub mod archiveorig;
 pub mod autopkgtest;
 pub mod bts;

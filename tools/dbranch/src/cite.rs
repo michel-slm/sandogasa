@@ -266,6 +266,29 @@ const DEP3: Citation = cite(Source::Dep {
     title: "Patch Tagging Guidelines",
 });
 
+const DEP14: Citation = cite(Source::Dep {
+    number: 14,
+    title: "Recommended layout for Git packaging repositories",
+});
+
+const GBP_CONF: Citation = cite(Source::Man {
+    page: "gbp.conf",
+    section: 5,
+    under: None,
+});
+
+const PRISTINE_TAR: Citation = cite(Source::Man {
+    page: "pristine-tar",
+    section: 1,
+    under: None,
+});
+
+const DEBAUDIT: Citation = cite(Source::Manual {
+    title: "debaudit",
+    part: "what it checks",
+    url: Some("https://debaudit.debian.net/"),
+});
+
 const DEP8: Citation = cite(Source::Dep {
     number: 8,
     title: "automatic as-installed package testing",
@@ -295,6 +318,11 @@ const SMOKE: &[Citation] = &[DEVREF_TESTING];
 
 /// Every check's sources, by slug. Sorted by slug.
 const TABLE: &[(&str, &[Citation])] = &[
+    ("archive-compression-differs", &[GBP_CONF, PRISTINE_TAR]),
+    ("archive-debian-tag-missing", &[DEP14]),
+    ("archive-orig-not-in-pristine-tar", &[DEP14, PRISTINE_TAR]),
+    ("archive-orig-not-recreated", &[PRISTINE_TAR]),
+    ("archive-upstream-tag-missing", &[DEP14]),
     ("binary-does-not-run", SMOKE),
     ("binary-not-run", SMOKE),
     (
@@ -357,6 +385,7 @@ const TABLE: &[(&str, &[Citation])] = &[
             WIKI_DECOPY,
         ],
     ),
+    ("debaudit-failed", &[DEBAUDIT]),
     (
         "gbp-branch-missing",
         &[
@@ -483,7 +512,12 @@ mod tests {
     /// stage of `update`): the first argument of every `Finding::new`
     /// outside their tests.
     fn reported_slugs() -> Vec<String> {
-        let code: String = [include_str!("check.rs"), include_str!("copyright.rs")]
+        let sources = [
+            include_str!("archivecheck.rs"),
+            include_str!("check.rs"),
+            include_str!("copyright.rs"),
+        ];
+        let code: String = sources
             .iter()
             .map(|source| {
                 source

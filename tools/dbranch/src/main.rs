@@ -78,8 +78,16 @@ Reads the source tree by default, which needs no build. Give --deb to
 add the two checks that need one: whether everything the source ships
 reaches a package, and whether the programs it installs actually run
 -- the second being the one a build can never do for you.
+Give --archive to check that the packaging remote still has what the
+version in unstable was made from: its tags, and pristine-tar entries
+that give the archive's orig tarballs.
 Writes nothing. Exits non-zero when something would block a sponsor.")]
     Check {
+        /// Also check that the packaging remote has what the version in
+        /// unstable was made from (needs the network).
+        #[arg(long)]
+        archive: bool,
+
         /// Built package(s) to check against (repeatable or CSV).
         #[arg(long, num_args = 1.., value_delimiter = ',', value_name = "DEB")]
         deb: Vec<PathBuf>,
@@ -781,6 +789,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Command::Check {
+            archive,
             repo,
             deb,
             json,
@@ -797,6 +806,7 @@ fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
                 quiet: json,
             };
             let opts = dbranch::check::CheckOptions {
+                archive,
                 repo,
                 debs: absolute_debs(deb),
                 json,

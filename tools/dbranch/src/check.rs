@@ -1258,6 +1258,9 @@ pub fn has_blocker(findings: &[Finding]) -> bool {
 
 /// What to check and where.
 pub struct CheckOptions {
+    /// Also compare the packaging remote with the version in unstable,
+    /// which needs the network.
+    pub archive: bool,
     /// The package working directory (the one holding `debian/`).
     pub repo: std::path::PathBuf,
     /// Built packages to inspect. Empty means the source-tree checks
@@ -1285,6 +1288,10 @@ pub fn run(opts: &CheckOptions, ui: &crate::ui::Ui) -> Result<Vec<Finding>, Stri
                 .unwrap_or_else(|_| opts.repo.clone())
                 .display()
         ));
+    }
+
+    if opts.archive {
+        sandogasa_cli::require_tools(&crate::archivecheck::TOOLS)?;
     }
 
     ui.step("Read the changelog and the source's own version");
@@ -1498,7 +1505,19 @@ pub fn run(opts: &CheckOptions, ui: &crate::ui::Ui) -> Result<Vec<Finding>, Stri
         findings.extend(smoke_findings(&results, &install));
     }
 
+    let compared = match opts.archive {
+        true => crate::archivecheck::run(
+            ui,
+            &opts.repo,
+            &header.package,
+            &header.version,
+            &mut findings,
+        ),
+        false => Ok(()),
+    };
+
     report(&findings, opts.json);
+    compared.map_err(|why| format!("not fully compared with the archive: {why}"))?;
     Ok(findings)
 }
 
@@ -1518,14 +1537,24 @@ pub(crate) fn run_harmless(
     argv: &[String],
     cwd: &std::path::Path,
 ) -> std::io::Result<(i32, String)> {
+    let (code, out, err) = query_harmless(ui, argv, cwd)?;
+    Ok((code, out + &err))
+}
+
+/// [`run_harmless`], with stdout and stderr apart, for output that is
+/// parsed.
+pub(crate) fn query_harmless(
+    ui: &crate::ui::Ui,
+    argv: &[String],
+    cwd: &std::path::Path,
+) -> std::io::Result<(i32, String, String)> {
     ui.show_command(argv);
     // Only a real run steps through: a dry run never waits, even
     // with `explain` on from the config file.
     if !ui.dry_run {
         ui.pause_if_explain();
     }
-    let (code, out, err) = ui.run_query(argv, cwd)?;
-    Ok((code, out + &err))
+    ui.run_query(argv, cwd)
 }
 
 /// The branch checked out, or an empty string when git cannot say.
@@ -3627,6 +3656,7 @@ mod tests {
         )
         .unwrap();
         let opts = CheckOptions {
+            archive: false,
             repo: dir.path().to_path_buf(),
             debs: Vec::new(),
             json: false,
@@ -3650,6 +3680,7 @@ mod tests {
         )
         .unwrap();
         let opts = CheckOptions {
+            archive: false,
             repo: dir.path().to_path_buf(),
             debs: Vec::new(),
             json: false,
@@ -3666,6 +3697,7 @@ mod tests {
     fn a_tree_with_no_debian_directory_is_an_error_not_a_pass() {
         let dir = tempfile::tempdir().unwrap();
         let opts = CheckOptions {
+            archive: false,
             repo: dir.path().to_path_buf(),
             debs: Vec::new(),
             json: false,
@@ -4036,6 +4068,7 @@ mod tests {
     fn a_deb_that_is_not_there_stops_the_run_naming_where_it_looked() {
         let dir = fixture("1.2.3-1");
         let opts = CheckOptions {
+            archive: false,
             repo: dir.path().to_path_buf(),
             debs: vec![std::path::PathBuf::from("definitely-not-here.deb")],
             json: false,

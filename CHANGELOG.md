@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### dbranch check --archive compares the remote with the archive
+
+After an upload, nothing said when the packaging repository couldn't
+reproduce what the archive has. fnlfmt 0.4.0-1's tag was never pushed,
+and its `pristine-tar` branch had the `.tar.gz` where the archive has the
+`.tar.xz`; debaudit's results were the only sign of it.
+
+`dbranch check --archive` looks on the packaging remote for the Debian
+and upstream tags of the version in unstable, and for a `pristine-tar`
+entry that gives each of its orig tarballs byte for byte. It also
+reports a gbp `compression` other than the archive's, and debaudit's
+results for that version. It changes no branch or tag, and prints the
+commands that fix what it finds (Resolves #404).
+
 ### dbranch check reports patches that apply only with fuzz
 
 `dbranch check` passed a patch whose context lines no longer quite match

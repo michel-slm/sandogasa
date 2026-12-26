@@ -556,7 +556,7 @@ fn remote_candidates(
 /// fork), else the only one it could be on. `None` when there is none,
 /// or no telling which; upstream's (`exclude`, or named `upstream`)
 /// holds upstream's packaging, not ours.
-fn packaging_remote(
+pub(crate) fn packaging_remote(
     repo: &Path,
     branch: &str,
     explicit: Option<&str>,

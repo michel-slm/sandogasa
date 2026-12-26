@@ -24,6 +24,9 @@ use crate::git;
 /// key is absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GbpConfig {
+    /// The compression of the orig tarballs gbp makes (`xz`, `gzip`, or
+    /// `auto`).
+    pub compression: Option<String>,
     pub debian_branch: Option<String>,
     /// The format naming the Debian release tags (`debian/%(version)s`).
     pub debian_tag: Option<String>,
@@ -354,6 +357,7 @@ fn settings(texts: &[String], command: &str) -> GbpConfig {
     let truthy = |key: &str| values.get(key).map(|v| is_truthy(v));
     let value = |key: &str| values.get(key).cloned();
     GbpConfig {
+        compression: value("compression"),
         debian_branch: value("debian-branch"),
         debian_tag: value("debian-tag"),
         upstream_branch: value("upstream-branch"),

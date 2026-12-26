@@ -178,7 +178,7 @@ stages you run need:
 
 ```
 dbranch autopkgtest [-C <dir>] --deb <file>... [--dry-run] [--explain]
-dbranch check [-C <dir>] [--deb <file>...] [--json]
+dbranch check [-C <dir>] [--archive] [--deb <file>...] [--json]
     [--dry-run] [--explain]
 dbranch clone <url> [<dir>] [--upstream-version <v>]
     [--debian-branch <branch>] [--upstream-remote <name>]
@@ -264,6 +264,23 @@ check a build can never do, because a build does not run the program:
 it extracts each package and invokes every `/usr/bin` entry with
 `--help`, which is how a missing support file turns into a visible
 failure rather than a user's first impression.
+
+`--archive` compares the packaging remote, the one the current branch
+tracks, with the version in unstable, over the network: whether someone
+else's clone, or [debaudit](https://debaudit.debian.net/), can tell what
+was uploaded and recreate its orig tarball. It looks for that version's
+Debian tag and upstream tag on the remote and, when `debian/gbp.conf`
+turns `pristine-tar` on, for an entry for each orig tarball in the
+archive's `.dsc`. It recreates each in a temporary repository that gets
+the branch and the upstream release from the remote, and compares the
+checksum. It also reports a `compression` set for gbp that isn't the
+archive's, and what debaudit found for that version, whose results can
+be older than the last push. A finding has the command that fixes it
+where there is one, such as `git push origin tag debian/0.4.0-1`.
+Nothing is changed, here or on the remote. It needs `rmadison`
+(devscripts), `curl` and, for the tarballs, `pristine-tar`. When a
+look-up fails, the findings so far are printed and the exit status is
+non-zero.
 
 Every finding carries a command that shows the same thing, so a report
 can be checked rather than believed, and a `see:` line naming where its

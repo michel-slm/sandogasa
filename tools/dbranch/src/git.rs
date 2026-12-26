@@ -432,6 +432,43 @@ pub fn top_level_names(repo: &Path, rev: &str) -> Vec<String> {
     }
 }
 
+/// Write the tree of `rev` without its top-level directories `names`
+/// to `repo`'s objects, and return its id.
+pub fn write_tree_without(repo: &Path, rev: &str, names: &[&str]) -> Option<String> {
+    let listed = Command::new("git")
+        .args(["ls-tree", "-z", rev])
+        .current_dir(repo)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    // `<mode> <type> <id>\t<name>`, as mktree reads it.
+    let kept: Vec<u8> = listed
+        .stdout
+        .split_inclusive(|b| *b == 0)
+        .filter(|entry| {
+            !names.iter().any(|name| {
+                entry
+                    .strip_suffix(b"\0")
+                    .unwrap_or(entry)
+                    .ends_with(format!("\t{name}").as_bytes())
+            })
+        })
+        .flatten()
+        .copied()
+        .collect();
+    let mut mktree = Command::new("git")
+        .args(["mktree", "-z"])
+        .current_dir(repo)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    std::io::Write::write_all(&mut mktree.stdin.take()?, &kept).ok()?;
+    let out = mktree.wait_with_output().ok()?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !id.is_empty()).then_some(id)
+}
+
 /// The configured remotes (`git remote`), in git's (sorted) order.
 pub fn remotes(repo: &Path) -> Vec<String> {
     Command::new("git")
