@@ -569,14 +569,10 @@ Defaults to import."
         )]
         stage: Vec<String>,
 
-        /// Debian suite to build against (e.g. unstable).
-        #[arg(
-            long,
-            value_name = "SUITE",
-            default_value = "testing",
-            help_heading = "Stages"
-        )]
-        build_suite: String,
+        /// Debian suite to build against (default: unstable when the
+        /// run uploads, else testing).
+        #[arg(long, value_name = "SUITE", help_heading = "Stages")]
+        build_suite: Option<String>,
 
         /// Build stage: never auto-refresh the pbuilder chroot.
         #[arg(long, help_heading = "Stages")]

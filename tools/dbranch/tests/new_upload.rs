@@ -54,7 +54,7 @@ fn fixture(binary_changes: Option<&str>) -> tempfile::TempDir {
     )
     .unwrap();
     if let Some(content) = binary_changes {
-        let result = dir.path().join("pbuilder/testing_result");
+        let result = dir.path().join("pbuilder/unstable_result");
         std::fs::create_dir_all(&result).unwrap();
         std::fs::write(
             result.join(format!("fnlfmt_{VERSION}_amd64.changes")),
@@ -143,7 +143,7 @@ const ORIG: &str = "Files:\n fnlfmt_0.3.2.orig.tar.gz\n";
 fn binary_changes(dir: &tempfile::TempDir) -> String {
     dir.path()
         .join(format!(
-            "pbuilder/testing_result/fnlfmt_{VERSION}_amd64.changes"
+            "pbuilder/unstable_result/fnlfmt_{VERSION}_amd64.changes"
         ))
         .display()
         .to_string()
@@ -233,6 +233,93 @@ fn a_new_package_without_a_build_names_the_build_stage() {
 }
 
 #[test]
+fn a_new_package_built_against_testing_is_not_uploaded() {
+    let dir = fixture(Some(ORIG));
+    let results = dir.path().join("pbuilder");
+    std::fs::rename(
+        results.join("unstable_result"),
+        results.join("testing_result"),
+    )
+    .unwrap();
+    let (ok, out, calls) = upload(&dir, "", 0, &[]);
+    assert!(!ok);
+    assert!(out.contains("was against testing"), "{out}");
+    assert!(out.contains("--stage build,upload"), "{out}");
+    assert!(!calls.contains("dput"), "{calls}");
+
+    // Asked for by name, they are uploaded, with a warning.
+    let (ok, out, calls) = upload(&dir, "", 0, &["--build-suite", "testing"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("should be built against unstable"), "{out}");
+    assert!(calls.contains("testing_result"), "{calls}");
+}
+
+#[test]
+fn an_upload_finds_a_build_under_unstables_other_name() {
+    let dir = fixture(Some(ORIG));
+    let results = dir.path().join("pbuilder");
+    std::fs::rename(results.join("unstable_result"), results.join("sid_result")).unwrap();
+    std::fs::write(results.join("unstable-base.tgz"), "").unwrap();
+    for extra in [&[][..], &["--build-suite", "sid"]] {
+        let (ok, out, calls) = upload(&dir, "", 0, extra);
+        assert!(ok, "{out}");
+        assert!(
+            out.contains("using the build of 0.3.2-1 in ~/pbuilder/sid_result"),
+            "{out}"
+        );
+        assert!(calls.contains("dput ftp-master"), "{calls}");
+        assert!(calls.contains("sid_result"), "{calls}");
+    }
+}
+
+/// Which suite's results a `--stage lint` run, with `extra` arguments,
+/// reads.
+fn linted(dir: &tempfile::TempDir, extra: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_dbranch"))
+        .args(["--no-defaults", "update", "--dry-run", "--stage", "lint"])
+        .args(extra)
+        .current_dir(dir.path().join("fnlfmt"))
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    let line = text.lines().find(|l| l.contains("lintian -I")).unwrap();
+    let (path, _) = line.split_once("_result/").unwrap();
+    path.rsplit('/').next().unwrap().to_string()
+}
+
+#[test]
+fn lint_reads_the_newest_build_whichever_run_made_it() {
+    let dir = fixture(Some(ORIG));
+    // Built by a run that uploads, linted by one that doesn't.
+    assert_eq!(linted(&dir, &[]), "unstable");
+    assert_eq!(linted(&dir, &["--build-suite", "testing"]), "testing");
+
+    // Then by a scratch build, linted by a source-only upload.
+    let results = dir.path().join("pbuilder");
+    let changes = format!("fnlfmt_{VERSION}_amd64.changes");
+    std::fs::create_dir(results.join("testing_result")).unwrap();
+    std::fs::write(results.join("testing_result").join(&changes), ORIG).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(results.join("unstable_result").join(&changes))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(linted(&dir, &[]), "testing");
+    let upload = ["--stage", "upload", "--upload-target", "ftp-master"];
+    assert_eq!(linted(&dir, &upload), "testing");
+    // An upload of the binaries takes, and lints, unstable's.
+    let binaries = [&upload[..], &["--with-binaries"]].concat();
+    assert_eq!(linted(&dir, &binaries), "unstable");
+}
+
+#[test]
 fn the_binary_changes_must_carry_the_orig() {
     let dir = fixture(Some("Files:\n fnlfmt_0.3.2-1.dsc\n"));
     let (ok, out, calls) = upload(&dir, "", 0, &[]);
@@ -259,9 +346,57 @@ fn a_dry_run_shows_the_check_without_running_it() {
         out.contains(&format!("debsign {}", binary_changes(&dir))),
         "{out}"
     );
-    // The default build suite is testing, which is not what an upload
-    // to the archive is built against.
+    // The run uploads, so it builds against unstable without asking.
+    assert!(!out.contains("--build-suite unstable"), "{out}");
+}
+
+#[test]
+fn a_run_that_uploads_builds_against_unstable() {
+    let dir = fixture(None);
+    let dry = |extra: &[&str]| {
+        let args = [&["--dry-run", "--with-binaries", "--stage", "build"], extra].concat();
+        let (ok, out, _) = upload(&dir, "", 0, &args);
+        assert!(ok, "{out}");
+        out
+    };
+    let out = dry(&[]);
+    assert!(out.contains("pbuilder-dist unstable ../fnlfmt"), "{out}");
+    assert!(!out.contains("warning:"), "{out}");
+
+    let out = dry(&["--build-suite", "testing"]);
+    assert!(out.contains("pbuilder-dist testing ../fnlfmt"), "{out}");
     assert!(out.contains("--build-suite unstable"), "{out}");
+}
+
+#[test]
+fn sid_builds_in_the_unstable_chroot_unless_only_its_own_exists() {
+    let dir = fixture(None);
+    let args = |suite| {
+        [
+            "--dry-run",
+            "--with-binaries",
+            "--stage",
+            "build",
+            "--build-suite",
+            suite,
+        ]
+    };
+    let (ok, out, _) = upload(&dir, "", 0, &args("sid"));
+    assert!(ok, "{out}");
+    assert!(out.contains("pbuilder-dist unstable ../fnlfmt"), "{out}");
+    assert!(
+        out.contains("sid and unstable are the same suite; using the unstable chroot"),
+        "{out}"
+    );
+    assert!(!out.contains("warning:"), "{out}");
+
+    std::fs::create_dir_all(dir.path().join("pbuilder")).unwrap();
+    std::fs::write(dir.path().join("pbuilder/sid-base.tgz"), "").unwrap();
+    let (ok, out, _) = upload(&dir, "", 0, &args("unstable"));
+    assert!(ok, "{out}");
+    assert!(out.contains("pbuilder-dist sid ../fnlfmt"), "{out}");
+    assert!(out.contains("using the sid chroot"), "{out}");
+    assert!(!out.contains("warning:"), "{out}");
 }
 
 #[test]

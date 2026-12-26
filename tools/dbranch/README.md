@@ -487,13 +487,21 @@ Unlike a rebuild the changelog is otherwise left as gbp writes it (a
 real new-upstream entry — your other commits since the last release
 show up as bullets, nothing is normalized away); the distribution is
 pinned to `unstable` so dch's release heuristic can't substitute the
-host's own (e.g. an Ubuntu devel codename). It builds against **testing** by default
-(`--build-suite unstable` to switch — sometimes deps removed from
-testing force it); upload goes to dput's default target (the Debian
-archive) with no flag, `--upload-target mentors` for a vetted upload,
-or `--debusine <name>` for a Debusine personal repository (the suite
-is `sid` — the Debian branch targets unstable). `watch-ci` is
-described under the `push` stage.
+host's own (e.g. an Ubuntu devel codename). A run with the `upload`
+stage builds against **unstable**, where the upload goes; any other
+builds against **testing**, which changes less from day to day, and
+where a build fails when a dependency is blocked from migrating.
+`--build-suite <suite>` overrides either (`--build-suite unstable` when
+a dependency was removed from testing). `sid` is accepted as another
+name for `unstable`: both use the `unstable` chroot, or the `sid` one
+when only that exists, and `dbranch` says so when it isn't the one
+named. An experimental upload is built against unstable, as
+`pbuilder-dist` can't create an experimental chroot. Upload goes to
+dput's default target (the Debian archive) with no flag,
+`--upload-target mentors` for a vetted upload, or `--debusine <name>`
+for a Debusine personal repository (the suite is `sid` — the Debian
+branch targets unstable). `watch-ci` is described under the `push`
+stage.
 
 Both `rebuild` and `update` write the changelog entry at `medium`
 urgency; pass `--urgency <level>` (e.g. `--urgency high`) to override —
@@ -959,9 +967,12 @@ Like `rpmbuild`'s build stages, `--stage` selects what to run
   stage's pbuilder run left (`debsign`) and uploads that instead. For such an
   upload the build passes `--debbuildopts -sa`, so that `.changes`
   carries the orig tarball, which a new source package needs and the
-  archive accepts again when it already has it. For `update`, build
-  with `--build-suite unstable`; `dbranch` warns about any other
-  chroot. A `rebuild` builds in its target release's chroot. When only binary packages
+  archive accepts again when it already has it. An `update` run
+  that uploads builds against unstable; `dbranch` warns when
+  `--build-suite` names another suite. Building in an earlier run needs
+  `--stage build --build-suite unstable`, as a run without the `upload`
+  stage builds against testing. The `lint` stage in a run that doesn't
+  build reads the newest build of the version, against either suite. A `rebuild` builds in its target release's chroot. When only binary packages
   are new and the changelog says `unstable`, it notes that the
   Developer's Reference prefers such uploads to go to experimental.
   The binaries come from the build, so run `build` first, in the same

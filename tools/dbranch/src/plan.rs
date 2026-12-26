@@ -591,6 +591,34 @@ pub fn pbuilder_base_tgz(codename: &str) -> Option<std::path::PathBuf> {
     pbuilder_folder(codename).map(|dir| dir.join(format!("{name}-base.tgz")))
 }
 
+/// The suite `dbranch update` builds against: the one asked for, else
+/// unstable for a run that uploads, as the upload goes there and its
+/// binaries should be built there, and testing for one that doesn't.
+///
+/// An upload to experimental builds against unstable too: pbuilder-dist
+/// can't make an experimental chroot (debootstrap has no script for it,
+/// and experimental holds too few packages to be one on its own).
+///
+/// `sid` and `unstable` name the same suite, but pbuilder-dist keeps a
+/// chroot for each. Either name gives `unstable`, unless `sid`'s is the
+/// only chroot there is (`has_chroot` says whether a name has one).
+pub fn update_build_suite(
+    asked: Option<&str>,
+    uploads: bool,
+    has_chroot: impl Fn(&str) -> bool,
+) -> String {
+    let suite = asked.unwrap_or(match uploads {
+        true => "unstable",
+        false => "testing",
+    });
+    match suite {
+        "sid" | "unstable" if !has_chroot("unstable") && has_chroot("sid") => "sid",
+        "sid" => "unstable",
+        other => other,
+    }
+    .to_string()
+}
+
 /// `lintian -I <target>...` — lint built artifacts. `-I` surfaces the
 /// info-level (`I:`) tags too, not just warnings/errors.
 pub fn lintian_argv(targets: &[String]) -> Vec<String> {
@@ -2050,6 +2078,33 @@ pub(crate) mod tests {
             pbuilder_argv("trixie-backports", "../f_1.dsc", true, None),
             with(&["../f_1.dsc", "--debbuildopts", "-sa"])
         );
+    }
+
+    #[test]
+    fn update_builds_against_unstable_only_when_it_uploads() {
+        let none = |_: &str| false;
+        assert_eq!(update_build_suite(None, true, none), "unstable");
+        assert_eq!(update_build_suite(None, false, none), "testing");
+        // What was asked for wins either way.
+        assert_eq!(update_build_suite(Some("testing"), true, none), "testing");
+        assert_eq!(
+            update_build_suite(Some("unstable"), false, none),
+            "unstable"
+        );
+    }
+
+    #[test]
+    fn sid_and_unstable_share_one_chroot() {
+        let both = |_: &str| true;
+        let only_sid = |s: &str| s == "sid";
+        for asked in ["sid", "unstable"] {
+            let suite = |has: &dyn Fn(&str) -> bool| update_build_suite(Some(asked), false, has);
+            assert_eq!(suite(&both), "unstable");
+            assert_eq!(suite(&|_| false), "unstable");
+            assert_eq!(suite(&only_sid), "sid");
+        }
+        assert_eq!(update_build_suite(None, true, only_sid), "sid");
+        assert_eq!(update_build_suite(None, false, only_sid), "testing");
     }
 
     #[test]

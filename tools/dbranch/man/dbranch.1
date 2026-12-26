@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH dbranch 1 2026-12-25 "sandogasa 0.29.1" "Sandogasa Manual"
+.TH dbranch 1 2026-12-26 "sandogasa 0.29.1" "Sandogasa Manual"
 .SH NAME
 dbranch \- Propagate a Debian package across its Ubuntu PPA and Debian branches
 .SH SYNOPSIS
@@ -456,8 +456,8 @@ Stages to run, repeatable or comma\-separated:
   all     import + copyright + source + build + lint + push
 Defaults to import.
 .TP
-\fB\-\-build\-suite\fR \fI<SUITE>\fR [default: testing]
-Debian suite to build against (e.g. unstable)
+\fB\-\-build\-suite\fR \fI<SUITE>\fR
+Debian suite to build against (default: unstable when the run uploads, else testing)
 .TP
 \fB\-\-no\-refresh\-chroot\fR
 Build stage: never auto\-refresh the pbuilder chroot

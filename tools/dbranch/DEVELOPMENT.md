@@ -661,11 +661,17 @@ is safe whether or not the check could tell:
 - **The binaries should be built against the target suite**: a
   `rebuild` builds in its target release's chroot (for a backport, the
   base release with the backports suite enabled; see "A backport
-  builds with its backports suite enabled"), and `update`'s
-  `--build-suite` defaults to testing, which suits a scratch build, so a
-  binary-including upload built elsewhere gets a warning naming
-  `--build-suite unstable`. It matters most for experimental, whose
-  binaries are kept as uploaded.
+  builds with its backports suite enabled"), and an `update` run that
+  uploads builds against unstable, where one that doesn't uses testing
+  (`plan::update_build_suite`). A binary-including upload with another
+  `--build-suite` gets a warning naming `--build-suite unstable`. An
+  experimental upload builds against unstable too: debootstrap has no
+  `experimental` script, and `pbuilder-dist` adds no unstable sources to
+  one (ubuntu-dev-tools, checked 2026-12-26).
+- **`sid` and `unstable` share one chroot.** `pbuilder-dist` keeps a
+  base tarball per name, so alternating between them builds in one that
+  may be years old. `unstable` is the one used, and `sid` only when
+  there is no `unstable` chroot, which saves creating a second.
 - **The binaries are never rebuilt unasked.** The upload takes
   pbuilder's `<pkg>_<ver>_<arch>.changes` from the build suite's result
   directory; missing, older than `HEAD`, or without the orig a new
@@ -1338,7 +1344,8 @@ the fork's project.
   heuristic otherwise fills in the *host's* distribution (an Ubuntu
   devel codename like `resolute`), which fails Debian CI. `update` also
   decouples the
-  build suite (`--build-suite`, default `testing`) from the changelog
+  build suite (`--build-suite`; by default `unstable` when
+  it uploads, else `testing`) from the changelog
   distribution, and uploads to dput's default target (no `--ppa`).
 - **Rebuild target type (PPA vs proposed-update vs backports).**
   `rebuild`'s merge flow serves three target types, chosen by

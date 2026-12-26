@@ -245,9 +245,9 @@ pub struct UpdateOptions {
     pub branch: Option<String>,
     /// Stages to run (`import` head, then the shared tail).
     pub stages: Stages,
-    /// `pbuilder-dist` distribution to build against (default
-    /// `testing`; `unstable` when testing is too broken).
-    pub build_suite: String,
+    /// `pbuilder-dist` distribution to build against; `None` picks one
+    /// by whether the run uploads (see [`plan::update_build_suite`]).
+    pub build_suite: Option<String>,
     /// Packaging remote to push to (default: the branch's own, else
     /// the only one; asks when several could).
     pub remote: Option<String>,
@@ -941,13 +941,17 @@ pub fn update(
         crate::nmu::Delay::Days(days) => Some(days),
         crate::nmu::Delay::None => None,
     };
-    if binaries && !matches!(opts.build_suite.as_str(), "unstable" | "sid") {
+    let build_suite = update_build_suite(opts);
+    if binaries && !matches!(build_suite.as_str(), "unstable" | "sid") {
         eprintln!(
-            "warning: the binaries are built in the {} chroot; an upload to the \
-             archive should be built against unstable (--build-suite unstable)",
-            opts.build_suite
+            "warning: the binaries are built in the {build_suite} chroot; an upload to \
+             the archive should be built against unstable (--build-suite unstable)"
         );
     }
+    let build_suite = match opts.stages.build {
+        true => build_suite,
+        false => earlier_build_suite(repo, opts, build_suite, binaries)?,
+    };
     let tag_failed = build_pipeline(
         ui,
         repo,
@@ -955,7 +959,7 @@ pub fn update(
         &remote,
         None,
         upstream_git.as_ref(),
-        &opts.build_suite,
+        &build_suite,
         None,
         opts.stages,
         opts.nowait,
@@ -998,6 +1002,65 @@ pub fn update(
         suggest_upstreaming(repo, &branch, upstream_git.as_ref());
     }
     tag_failures(&tag_failed.map(|e| vec![(branch, e)]).unwrap_or_default())
+}
+
+/// The suite an `update` run builds against
+/// ([`plan::update_build_suite`]), with a note when the chroot used has
+/// the suite's other name.
+fn update_build_suite(opts: &UpdateOptions) -> String {
+    let asked = opts.build_suite.as_deref();
+    let suite = plan::update_build_suite(asked, opts.stages.upload, |name| {
+        plan::pbuilder_base_tgz(name).is_some_and(|tgz| tgz.exists())
+    });
+    let named = asked.unwrap_or("unstable");
+    if opts.stages.build && matches!(suite.as_str(), "sid" | "unstable") && named != suite {
+        eprintln!(
+            "note: {named} and {suite} are the same suite; using the {suite} chroot \
+             (~/pbuilder/{suite}-base.tgz)"
+        );
+    }
+    suite
+}
+
+/// For a run that lints or uploads what an earlier one built: the suite
+/// whose results hold the newest build of this version, as the default
+/// suite depends on whether a run uploads, and unstable's results can be
+/// under either of its names. `suite`, this run's own, when there is no
+/// build, or when another suite was asked for.
+///
+/// `binaries` says that they are uploaded, which one against testing is
+/// not to be unless asked for.
+fn earlier_build_suite(
+    repo: &Path,
+    opts: &UpdateOptions,
+    suite: String,
+    binaries: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if !opts.stages.lint && !binaries {
+        return Ok(suite);
+    }
+    let candidates: &[&str] = match opts.build_suite.as_deref() {
+        Some("unstable" | "sid") => &["unstable", "sid"],
+        Some(_) => return Ok(suite),
+        None if binaries => &["unstable", "sid"],
+        None => &["unstable", "sid", "testing"],
+    };
+    let (package, version) = top_package_version(repo)?;
+    let version = plan::version_no_epoch(&version);
+    let built = |name: &str| {
+        let dir = plan::pbuilder_result_dir(name)?;
+        let changes = crate::newqueue::binary_changes(&dir, &package, version)?;
+        changes.metadata().ok()?.modified().ok()
+    };
+    let newest = candidates
+        .iter()
+        .filter_map(|name| Some((built(name)?, *name)))
+        .max();
+    let Some((_, newest)) = newest.filter(|(_, name)| *name != suite) else {
+        return Ok(suite);
+    };
+    eprintln!("note: using the build of {version} in ~/pbuilder/{newest}_result");
+    Ok(newest.to_string())
 }
 
 /// [`suggest_upstreaming`]'s note, when the branch has packaging
@@ -4614,9 +4677,21 @@ fn binary_changes_for_upload(
         dir.join(format!("{package}_{ver}_{}.changes", host_deb_arch()))
     } else {
         let found = crate::newqueue::binary_changes(&dir, package, ver).ok_or_else(|| {
+            // `--stage all` builds without uploading, so in testing.
+            let elsewhere = plan::pbuilder_result_dir("testing")
+                .filter(|testing| *testing != dir)
+                .filter(|testing| crate::newqueue::binary_changes(testing, package, ver).is_some())
+                .map(|testing| {
+                    format!(
+                        " (the build in {} was against testing, and an upload's binaries \
+                         should be built against {build_suite})",
+                        testing.display()
+                    )
+                })
+                .unwrap_or_default();
             format!(
-                "no binary .changes for {package} {version} in {}: run the build stage \
-                 (--stage build,upload)",
+                "no binary .changes for {package} {version} in {}{elsewhere}: run the build \
+                 stage (--stage build,upload)",
                 dir.display()
             )
         })?;
@@ -6607,7 +6682,7 @@ mod tests {
         let opts = UpdateOptions {
             branch: None,
             stages: parse_update_stages(&[]).unwrap(), // import
-            build_suite: "testing".to_string(),
+            build_suite: None,
             remote: None,
             upstream_remote: None,
             upstream_version: None,
@@ -7453,7 +7528,7 @@ mod tests {
                 upload: true,
                 ..Stages::default()
             },
-            build_suite: "testing".to_string(),
+            build_suite: None,
             remote: None,
             upstream_remote: None,
             upstream_version: None,
@@ -7482,7 +7557,7 @@ mod tests {
                 upload: true,
                 ..Stages::default()
             },
-            build_suite: "testing".to_string(),
+            build_suite: None,
             remote: None,
             upstream_remote: None,
             upstream_version: None,
@@ -8195,7 +8270,7 @@ E: damo: an-error\n";
                 push: true,
                 ..Stages::default()
             },
-            build_suite: "testing".to_string(),
+            build_suite: None,
             remote: None,
             upstream_remote: None,
             upstream_version: None,
@@ -8310,7 +8385,7 @@ E: damo: an-error\n";
                 source: true,
                 ..Stages::default()
             },
-            build_suite: "testing".to_string(),
+            build_suite: None,
             remote: None,
             upstream_remote: None,
             upstream_version: Some("1.2".to_string()),

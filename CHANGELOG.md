@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### dbranch update builds against unstable when it uploads
+
+`dbranch update` built in the testing chroot unless `--build-suite` said
+otherwise, even when the same run uploaded the result to unstable. A
+package's first upload carries the binaries from that build, so they
+were built against the wrong suite, with only a warning.
+
+A run with the `upload` stage now builds against unstable, and any other
+still against testing. `--build-suite` overrides both. A run that lints
+or uploads an earlier run's build looks for the newest one in either
+suite's results, but uploads binaries built against testing only when
+asked to: to upload them in a later run, build with
+`--build-suite unstable`.
+
+`sid` and `unstable` now mean the same chroot. `pbuilder-dist` keeps one
+for each name, so a run with `--build-suite sid` could build in a chroot
+untouched for years while the `unstable` one was current. Either name
+uses `unstable`'s, or `sid`'s when that is the only one, and `dbranch`
+says which when it isn't the one named (Resolves #322).
+
 ### dbranch check --archive compares the remote with the archive
 
 After an upload, nothing said when the packaging repository couldn't
