@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //
 // CentOS Connect, 2027-01-29, 15:45 (20 min + 5 min questions). Build with:
-//   typst compile 2027-centos-connect-wheres-my-fix.typ
+//   typst compile 2027-centos-connect-where-is-my-fix.typ
 // Sources, per-slide notes, likely questions and what to recheck before
 // the talk: NOTES.md. Slides marked TODO wait for sandogasa #184 and #423.
 

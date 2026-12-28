@@ -3,7 +3,7 @@
 These are the notes for the CentOS Connect 2027 talk, on 2027-01-29 at
 15:45: 20 minutes of talk and 5 of questions. The approved title is
 "Where's my fix? Making in-flight CentOS Stream fixes visible". The
-deck is `2027-centos-connect-wheres-my-fix.typ`. The FRCL presentation
+deck is `2027-centos-connect-where-is-my-fix.typ`. The FRCL presentation
 (January 2027) covers the timing data, and this talk points to it.
 
 Ground rules, as decided on 2026-12-26:
