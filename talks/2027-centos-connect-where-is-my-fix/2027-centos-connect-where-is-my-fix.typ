@@ -3,7 +3,7 @@
 // CentOS Connect, 2027-01-29, 15:45 (20 min + 5 min questions). Build with:
 //   typst compile 2027-centos-connect-where-is-my-fix.typ
 // Sources, per-slide notes, likely questions and what to recheck before
-// the talk: NOTES.md. Slides marked TODO wait for sandogasa #184 and #423.
+// the talk: NOTES.md. Slides marked TODO still need input.
 
 #import "@preview/diatypst:0.9.1": *
 
@@ -117,41 +117,53 @@ tracking issue per Proposed Update, in the SIG's GitLab group
 from a machine with the SIG inventory]
 
 == cpu-sig-tracker: `timeline`
-// cpu-sig-tracker 0.29.1, run 2026-12-28
+// cpu-sig-tracker 0.29.2, run 2026-12-29; URL, "filed:" line and the
+// stock fix's provenance note left out
 
 ```
 rsync c10s [security] CVE-2026-119741
     SIG: rsync-3.5.0-2~proposed.el10 built 2026-11-09, in -release 2026-11-13
     stock fix: rsync-3.5.0-4.el10 built 2026-11-18, compose-bound 2026-11-25
+    the stock commit names:
+      RHEL-300046 (restricted, filed between 2026-11-03 17:21 and 18:58 UTC)
     RHEL: RHSA-2026:102293 2026-11-23
     → covered 12 days; Stream behind RHEL by 2 days
 ```
 
 - *"Compose-bound"* means signed. Users got the fix in the 2026-11-30
   compose, on the mirrors 12-01: *7 to 8 days* behind RHEL, not 2
-- The tool can't see that: nothing records which composes were released
-
-#todo[add the restricted RHEL issue's estimated filing date once
-sandogasa \#184 is released; show the new output line]
+- RHEL's issue is restricted; its filing date is estimated from the
+  public issues filed just before and after it: 2026-11-03, six days
+  before the SIG's fix was filed
+- The tool can't see releases: nothing records which composes were released
 
 == Where the tools fall short: git
-// cpu-sig-tracker 0.29.1, run 2026-12-28
+// cpu-sig-tracker 0.29.1 (before) and 0.29.2 (after), run 2026-12-28
+// and 2026-12-29; URL, "filed:" and SIG lines left out, and the four
+// restricted RHEL issues (RHEL-302130, -302299, -302321, -313534)
+// summarized in one line
 
-*Before*:
+*Before* (0.29.1):
 
 ```
 git c10s [security]
     stock fix: - built -, compose-bound -
     note: no stock fix found: MR not merged, no stock commit names the change
-    note: shadowed by stock git-2.56.1-1.el10
 ```
 
 - The SIG's MR (git!32) was closed with a link to *git!54*, "update to
   2.56.1"; that commit names no CVE
-- A person reading the closing comment finds the fix at once
 
-*After*:
-#todo[output once sandogasa \#423 (follow the MR linked at closing) is released]
+*After* (0.29.2, which follows the link):
+
+```
+git c10s [security]
+    stock fix: git-2.56.1-1.el10 built 2026-12-14, compose-bound 2026-12-16
+      (built from git!54, linked when git!32 was closed)
+    the stock commit names: 4 restricted RHEL issues, filed 2026-11-05 to 11-23
+    RHEL: - -
+    → covered 33 days
+```
 
 == What is missing
 

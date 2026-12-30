@@ -46,26 +46,31 @@ noted. Cite a commit there, not copied numbers.
    machine has no SIG inventory or cpu-sig-tracker config. Run
    `status` without `--refresh`, which rewrites issues, and run
    `ping --dry-run`.
-7. **`timeline`** (2.5 min). The output is from cpu-sig-tracker 0.29.1,
-   run on 2026-12-28.
+7. **`timeline`** (2.5 min). The output is from cpu-sig-tracker 0.29.2,
+   run on 2026-12-29, with the issue URL, the `filed:` line and the
+   stock fix's provenance note left out.
    - "Compose-bound" is the signing date. The 2026-11-30 composes
      carry rsync-3.5.0-4.el10 (from the Meta mirror's package lists),
      and the mirrors had it on 2026-12-01.
-   - Add the filing-date estimate from sandogasa #184 once it is
-     released. The estimate is a bracket from neighboring public Jira
-     keys, not a date.
-8. **git** (2 min). The "before" output is from 0.29.1, run on
-   2026-12-28.
+   - The filing date of RHEL-300046 is an estimate (sandogasa #184): a
+     bracket from the neighboring public Jira keys, not a date. The
+     SIG's RHEL issue (RHEL-303721) and MR are from 2026-11-09.
+8. **git** (2 min). "Before" is from 0.29.1, run on 2026-12-28;
+   "after" from 0.29.2 (sandogasa #423), run on 2026-12-29.
    - git!32 (c10s) was opened on 2026-11-13 and closed on 2026-12-10
      with a link to !54. !54 rebased to 2.56.1 and was merged on
      2026-12-16. The c10s build was signed on 2026-12-16 and was not
      on the mirrors as of 2026-12-26.
-   - Add the "after" output once sandogasa #423 is released.
-   - Also seen in the same output: `RHEL: - -` for git, although
+   - The slide sums up four restricted RHEL issues in one line:
+     RHEL-302130, RHEL-302299 and RHEL-302321 (all estimated
+     2026-11-05) and RHEL-313534 (estimated 2026-11-23).
+   - "covered 33 days" counts from the SIG build (2026-11-13) to the
+     stock build's signing (2026-12-16). 0.29.1 said 12 days, counted
+     to the shadowing date.
+   - Still open in 0.29.2: `RHEL: - -` for git, although
      RHSA-2026:104819 (RHEL 10, 2026-11-30) fixes CVE-2026-105437.
-     Check why `timeline` doesn't find it (likely: the tracking issue
-     names no CVE). Either file it as a sandogasa issue or mention it
-     as a second gap.
+     Likely cause: the tracking issue names no CVE. Either file it as
+     a sandogasa issue or mention it as a second gap.
    - Fixes whose commit names no CVE: nginx-1.26.3-11.el10,
      kernel-5.14.0-716.el9 and kernel-6.12.0-264.el10, found by
      changelog or commit title (ac3e875).
